@@ -1,0 +1,15 @@
+[Unit]
+Description=Aayush TV stream resolver
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/stream-resolver
+EnvironmentFile=/opt/stream-resolver/.env
+ExecStart=/usr/bin/python3 /opt/stream-resolver/stream_resolver.py
+Restart=always
+RestartSec=3
+User=azureuser
+
+[Install]
+WantedBy=multi-user.target

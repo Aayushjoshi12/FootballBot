@@ -1191,13 +1191,17 @@ async def resolve_watch(text: str, model, channels: list[dict] | None = None) ->
     # fixture is not a match — the caller says the team is not
     # live (with its next fixture) instead — and the reserve team
     # is never a match (18 Nov 2026: Barcelona II panel in
-    # #general). Other teams keep the old behaviour: an upcoming
-    # fixture can still be followed.
+    # #general). Football only, too: the basketball club shares
+    # the name (22 Nov 2026: a Liga ACB game was picked for a
+    # Barcelona query). Other teams keep the old behaviour: an
+    # upcoming fixture can still be followed.
     barca_query = is_barca_query(q)
     if barca_query:
         grounding = [g for g in grounding
                      if str(g.get("status") or "").lower()
-                     in _BARCA_LIVE_STATUSES]
+                     in _BARCA_LIVE_STATUSES
+                     and str(g.get("sport") or "").strip().lower()
+                     == "football"]
     exact = [g for g in grounding
              if _norm(g["home"]) == _norm(q) or _norm(g["away"]) == _norm(q)]
     if len(exact) == 1:
@@ -1329,8 +1333,14 @@ async def maybe_auto_watch_barca() -> dict | None:
     except Exception as exc:
         log.warning("[barca-watch] search failed (%s)", type(exc).__name__)
         return None
+    # Football only: the search covers every sport, and the
+    # basketball club carries the same "Barcelona" name — its
+    # Liga ACB game passed the name check and was auto-watched
+    # in #general (22 Nov 2026). "Barcelona" means the men's
+    # senior football team, nothing else.
     live = [g for g in (result or {}).get("games") or []
             if str(g.get("status") or "").lower() in _BARCA_LIVE_STATUSES
+            and str(g.get("sport") or "").strip().lower() == "football"
             and barcelona_reminder._is_barcelona(g)]
     if not live:
         return None

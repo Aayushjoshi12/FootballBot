@@ -644,10 +644,14 @@ async def cmd_game(interaction: discord.Interaction, query: str, detail: str = "
         # "Barcelona" means the main team, live now. A live
         # main-team game shows normally; anything else gets the
         # plain not-live answer — never the Barcelona II game
-        # (18 Nov 2026: it posted a Barcelona II panel).
+        # (18 Nov 2026: it posted a Barcelona II panel) and
+        # never another sport's Barcelona (22 Nov 2026: the
+        # basketball club's Liga ACB game) — football only.
         live_games = [g for g in games
                       if str(g.get("status") or "").lower()
-                      in _LIVE_STATUSES]
+                      in _LIVE_STATUSES
+                      and str(g.get("sport") or "").strip().lower()
+                      == "football"]
         if live_games:
             games = live_games
         else:

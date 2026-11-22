@@ -1496,6 +1496,13 @@ def _onex_detail_from_raw(g: dict) -> dict | None:
         g.get("matchInfoObj"), dict) else {}
     m["venue"] = info.get("location") or ""
     m["format"] = info.get("matchFormat") or ""
+    # Stream: the raw live entry carries the video object
+    # {enabled, id} — the DR_ id is what the minter mints from.
+    # This is the authority for video (no gameInfo call needed);
+    # gameInfo only has a bool and often 400s from datacentre IPs.
+    vid = g.get("video") if isinstance(g.get("video"), dict) else {}
+    m["video"] = bool(vid.get("enabled"))
+    m["video_id"] = vid.get("id") or None
     return m
 
 
@@ -1580,7 +1587,12 @@ async def onex_game_detail(raw: dict) -> dict | None:
         detail["weather"] = info.get("weather")
         detail["has_lineups"] = info.get("has_lineups", False)
         detail["has_stadium"] = info.get("has_stadium", False)
-        detail["video"] = info.get("video", False)
+        # The raw live entry is the authority for video (it carries the
+        # DR_ id in video_id); gameInfo only has a bool and often 400s.
+        # Only let gameInfo fill the flag when the raw entry had no
+        # video info at all — never overwrite the raw video/video_id.
+        if not detail.get("video_id") and info.get("video"):
+            detail["video"] = True
         if info.get("start_ts"):
             detail["start_ts"] = info["start_ts"]
         cricket = detail.get("cricket")

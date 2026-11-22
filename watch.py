@@ -187,7 +187,11 @@ def render_detail(d: dict, level: str = DETAIL_SIMPLE,
     gid = str(d.get("onex_id") or d.get("id") or "?")
     const = d.get("const_id")
     lines.append(f"Game ID: {gid}" + (f" · {const}" if const else ""))
-    if d.get("video"):
+    vid = d.get("video_id")
+    if vid:
+        lines.append(
+            f"Watch: https://aayushlife.live/stream.html?videoId={vid}")
+    elif d.get("video"):
         lines.append("Video: Live stream available")
     if d.get("has_lineups"):
         lines.append("Line-ups: Available")

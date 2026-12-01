@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 import discord
 import maintenance
 from normalizer import (base_team_name, is_reserve_team,
-                        team_name_matches)
+                        is_simulated_game, team_name_matches)
 from providers import free_fixtures_for_day
 
 log = logging.getLogger("barcelona_reminder")
@@ -71,10 +71,15 @@ def _kickoff(match: dict) -> datetime | None:
 
 def _is_barcelona(match: dict) -> bool:
     """True only for the main FC Barcelona team — never Barcelona II,
-    Barcelona B, Barça Atlètic or any youth/reserve side. The old
+    Barcelona B, Barça Atlètic, any youth/reserve side, any women's
+    side, or any simulated/e-sports ("cyber") side. The old
     check only excluded "barcelona b", so "Barcelona" matched
     Barcelona II and the auto-watch posted its panel in #general
-    (18 Nov 2026)."""
+    (18 Nov 2026); the same hole later let "Barcelona (cyber)"
+    through (1 Dec 2026) — 1xBet lists cyber football under
+    sport "Football" and tags the team "(cyber)"."""
+    if is_simulated_game(match):
+        return False
     return any(team_name_matches("barcelona", str(match.get(k, "")))
                for k in ("home", "away"))
 

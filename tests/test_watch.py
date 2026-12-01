@@ -2599,6 +2599,35 @@ class TestBarcaAutoWatch(unittest.IsolatedAsyncioTestCase):
             await wmod.on_tick(self.bot, [])
         self.assertEqual(wmod._watches, {})
 
+    async def test_barca_cyber_does_not_start(self):
+        # 1 Dec 2026: "Barcelona" matched "Barcelona (cyber)" —
+        # 1xBet lists cyber football under sport "Football" and
+        # tags the team "(cyber)", so the reserve rule never fired
+        # and the auto-watch posted its goal alerts in #general.
+        # A simulated game must never start the auto-watch.
+        cyber = {"onex_id": 775408758, "home": "Baskonia (cyber)",
+                 "away": "Barcelona (cyber)",
+                 "league": "Cyber Football. La Liga",
+                 "status": "2H", "home_score": 47, "away_score": 55}
+        with patch.object(wmod.prov, "onex_search",
+                          new=AsyncMock(return_value={"games": [cyber],
+                                                      "detail": None})):
+            await wmod.on_tick(self.bot, [])
+        self.assertEqual(wmod._watches, {})
+        self.assertEqual(len(self.channel.sent), 0)
+
+    async def test_barca_women_does_not_start(self):
+        women = {"onex_id": 775408759, "home": "Barcelona (W)",
+                 "away": "Real Madrid (W)",
+                 "league": "Women. LaLiga",
+                 "status": "2H", "home_score": 1, "away_score": 0}
+        with patch.object(wmod.prov, "onex_search",
+                          new=AsyncMock(return_value={"games": [women],
+                                                      "detail": None})):
+            await wmod.on_tick(self.bot, [])
+        self.assertEqual(wmod._watches, {})
+        self.assertEqual(len(self.channel.sent), 0)
+
     async def test_check_throttled_to_thirty_seconds(self):
         self.games1x2 = _load("games1x2.json")
         prov._onex_reset_caches()
@@ -2633,6 +2662,14 @@ class TestTeamNameMatching(unittest.TestCase):
         self.assertFalse(team_name_matches("barcelona", "Barcelona B"))
         self.assertFalse(team_name_matches("barcelona", "Barça Atlètic"))
         self.assertFalse(team_name_matches("barcelona", "Barcelona U19"))
+        # 1 Dec 2026: simulated ("cyber") and women's sides tag
+        # the name in parentheses, so the reserve rule never fired.
+        self.assertFalse(team_name_matches("barcelona",
+                                          "Barcelona (cyber)"))
+        self.assertFalse(team_name_matches("barcelona",
+                                          "Barcelona Women"))
+        self.assertFalse(team_name_matches("barcelona",
+                                          "Barcelona (W)"))
 
     def test_reserve_team_matches_when_named(self):
         from normalizer import team_name_matches
@@ -2658,6 +2695,11 @@ class TestTeamNameMatching(unittest.TestCase):
             "Barcelona II", "Can Vidalet", "Barcelona II"))
         self.assertFalse(search_hit_blocked_by_reserve_rule(
             "Real Madrid", "Can Vidalet", "Barcelona II"))
+        # 1 Dec 2026: the cyber game was a search hit too.
+        self.assertTrue(search_hit_blocked_by_reserve_rule(
+            "Barcelona", "Baskonia (cyber)", "Barcelona (cyber)"))
+        self.assertTrue(search_hit_blocked_by_reserve_rule(
+            "Barcelona", "Barcelona (W)", "Real Madrid (W)"))
 
 
 class TestBarcaTeamMatching(unittest.IsolatedAsyncioTestCase):

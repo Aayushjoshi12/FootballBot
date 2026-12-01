@@ -61,7 +61,9 @@ import db
 import history
 import maintenance
 from normalizer import (base_team_name, is_reserve_team,
-                        reserve_suffix, team_name_matches)
+                        is_simulated_game, reserve_suffix,
+                        search_hit_blocked_by_reserve_rule,
+                        team_name_matches)
 import providers as prov
 
 log = logging.getLogger("watch")
@@ -950,18 +952,14 @@ def _is_barca_reserve_game(entry: dict) -> bool:
 
 
 def _is_reserve_mismatch(text: str, entry: dict) -> bool:
-    """True when a resolved game is a reserve side but the user's
+    """True when a resolved game is a qualified side but the user's
     words name only the base team — e.g. the AI picking
-    "Barcelona II" for "Barcelona". (18 Nov 2026: that exact
-    pick posted a Barcelona II panel in #general.)"""
-    from normalizer import canonical_team_name
-    q = canonical_team_name(text)
+    "Barcelona II" — or "Barcelona (cyber)" — for "Barcelona".
+    (18 Nov 2026: that exact pick posted a Barcelona II panel in
+    #general; 1 Dec 2026: the same hole let a cyber game through.)"""
     for side in (entry.get("home", ""), entry.get("away", "")):
-        if is_reserve_team(side):
-            base = base_team_name(side)
-            if (base and base in q
-                    and reserve_suffix(q) != reserve_suffix(side)):
-                return True
+        if search_hit_blocked_by_reserve_rule(text, side, ""):
+            return True
     return False
 
 
@@ -1201,7 +1199,8 @@ async def resolve_watch(text: str, model, channels: list[dict] | None = None) ->
                      if str(g.get("status") or "").lower()
                      in _BARCA_LIVE_STATUSES
                      and str(g.get("sport") or "").strip().lower()
-                     == "football"]
+                     == "football"
+                     and not is_simulated_game(g)]
     exact = [g for g in grounding
              if _norm(g["home"]) == _norm(q) or _norm(g["away"]) == _norm(q)]
     if len(exact) == 1:
@@ -1337,10 +1336,14 @@ async def maybe_auto_watch_barca() -> dict | None:
     # basketball club carries the same "Barcelona" name — its
     # Liga ACB game passed the name check and was auto-watched
     # in #general (22 Nov 2026). "Barcelona" means the men's
-    # senior football team, nothing else.
+    # senior football team, nothing else. Simulated football is
+    # listed under sport "Football" too, so the name/league
+    # check below is what keeps "Barcelona (cyber)" out
+    # (1 Dec 2026: its goal alerts posted in #general).
     live = [g for g in (result or {}).get("games") or []
             if str(g.get("status") or "").lower() in _BARCA_LIVE_STATUSES
             and str(g.get("sport") or "").strip().lower() == "football"
+            and not is_simulated_game(g)
             and barcelona_reminder._is_barcelona(g)]
     if not live:
         return None

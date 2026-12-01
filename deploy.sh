@@ -41,9 +41,38 @@ print("ALL SMOKE OK")
 EOF
 [ $? -ne 0 ] && exit 1
 echo "== bad watches currently stored (before cleanup) =="
-sqlite3 football_bot.db "SELECT channel_id, game_id, home, away, league FROM watches WHERE game_id='775408758' OR home LIKE '%cyber%' OR away LIKE '%cyber%' OR league LIKE '%cyber%' OR home LIKE '%esport%' OR away LIKE '%esport%' OR league LIKE '%esport%' OR home LIKE '%(W)%' OR away LIKE '%(W)%' OR home LIKE '%Women%' OR away LIKE '%Women%' OR home LIKE '%women%' OR away LIKE '%women%';" || echo "(sqlite3 query failed — check manually)"
+# sqlite3 CLI is not installed on the VM — use python3's sqlite3
+# module instead (2026-12-01: the CLI calls failed with
+# "command not found" on the first deploy; the table was empty
+# then, but the cleanup must work when bad rows do exist).
+python3 - <<'EOF'
+import sqlite3
+con = sqlite3.connect("football_bot.db")
+cur = con.cursor()
+cond = ("game_id='775408758' OR home LIKE '%cyber%' OR away LIKE '%cyber%'"
+        " OR league LIKE '%cyber%' OR home LIKE '%esport%' OR away LIKE '%esport%'"
+        " OR league LIKE '%esport%' OR home LIKE '%(W)%' OR away LIKE '%(W)%'"
+        " OR home LIKE '%Women%' OR away LIKE '%Women%'"
+        " OR home LIKE '%women%' OR away LIKE '%women%'")
+print(cur.execute(
+    "SELECT channel_id, game_id, home, away, league FROM watches WHERE " + cond
+).fetchall())
+EOF
 echo "== delete bad watch rows (cyber / esports / women's Barcelona) =="
-sqlite3 football_bot.db "DELETE FROM watches WHERE game_id='775408758' OR home LIKE '%cyber%' OR away LIKE '%cyber%' OR league LIKE '%cyber%' OR home LIKE '%esport%' OR away LIKE '%esport%' OR league LIKE '%esport%' OR home LIKE '%efootball%' OR away LIKE '%efootball%' OR home LIKE '%(W)%' OR away LIKE '%(W)%' OR home LIKE '%Women%' OR away LIKE '%Women%' OR home LIKE '%women%' OR away LIKE '%women%'; SELECT changes();"
+python3 - <<'EOF'
+import sqlite3
+con = sqlite3.connect("football_bot.db")
+cur = con.cursor()
+cond = ("game_id='775408758' OR home LIKE '%cyber%' OR away LIKE '%cyber%'"
+        " OR league LIKE '%cyber%' OR home LIKE '%esport%' OR away LIKE '%esport%'"
+        " OR league LIKE '%esport%' OR home LIKE '%efootball%' OR away LIKE '%efootball%'"
+        " OR home LIKE '%(W)%' OR away LIKE '%(W)%'"
+        " OR home LIKE '%Women%' OR away LIKE '%Women%'"
+        " OR home LIKE '%women%' OR away LIKE '%women%'")
+cur.execute("DELETE FROM watches WHERE " + cond)
+print("deleted:", cur.rowcount)
+con.commit()
+EOF
 echo "== restart bot =="
 systemctl restart footballbot.service
 sleep 5

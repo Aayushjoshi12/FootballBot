@@ -708,6 +708,11 @@ async def espn_live(espn_slug: str, apf_lid: int) -> tuple[list[Match], dict[str
 
 _ONEX = ONEXBET_BASE_URL.rstrip("/")
 _ONEX_FEED = f"{_ONEX}/service-api/main-live-feed/v3"
+# Vercel proxy's raw live lists (?mode=raw): the fallback when the
+# mirror black-holes the VM's IP. Vercel's egress still reaches the
+# mirror, and the raw lists are the same games1x2 + topGamesByStat
+# shape the bot's detail builder consumes, un-normalized.
+_ONEX_VERCEL_RAW = "https://aayush-tv-minter.vercel.app/api/onexbet?mode=raw"
 
 # Headers reproduced from the captured browser request. Referer is the
 # live-football index page (the browser's Referer was the match page it
@@ -1636,13 +1641,36 @@ _fix_cache: dict[str, tuple[float, list[dict] | None]] = {
 
 def _onex_reset_caches() -> None:
     """Clear the live + fixture caches (tests only)."""
+    global _onex_direct_down_until
     _live_cache["ts"] = 0.0
     _live_cache["raw"] = None
     _live_cache["fetch_ok"] = True
+    _onex_direct_down_until = 0.0
     _fix_cache["npl"] = (0.0, None)
     _fix_cache["uefa"] = (0.0, None)
     _npl_card_cache.update(
         {"ts": 0.0, "home": "", "away": "", "card": None})
+
+
+# Direct-mirror circuit breaker (29 Nov 2026): the mirror
+# black-holes the VM's IP for hours at a time, and each dead
+# direct fetch burns ~105s (3 hc.get retries x 35s timeouts)
+# before the Vercel fallback even starts — during which the tick
+# delivers nothing and every live panel freezes (Arsenal vs
+# Man City froze at 45:26 on exactly this). Once the direct legs
+# fail, skip them for _ONEX_DIRECT_BREAKER_S and go straight to
+# Vercel (answers in ~1s when the mirror is up), so a panel
+# recovers within seconds of the feed coming back instead of
+# after another 105s retry cycle. A fresh direct attempt also
+# caps at _ONEX_DIRECT_TIMEOUT_S — a healthy mirror answers
+# in under 2s, so waiting longer is never useful. Trade-off:
+# while the breaker is open the tick hits Vercel about once per
+# 3s (the cache TTL); an all-day outage would be ~29k Vercel
+# calls, inside the Hobby 100k/day budget, and outages last
+# hours, not days.
+_ONEX_DIRECT_BREAKER_S = 60.0
+_ONEX_DIRECT_TIMEOUT_S = 8.0
+_onex_direct_down_until: float = 0.0
 
 
 async def onex_live_raw() -> list[dict]:
@@ -1652,6 +1680,7 @@ async def onex_live_raw() -> list[dict]:
     it, so /game and /watch usually cost zero HTTP calls. Otherwise
     both lists are fetched in parallel and the cache is refreshed.
     Callers must not mutate the returned list (it is the cache)."""
+    global _onex_direct_down_until
     now = time.monotonic()
     cached = _live_cache["raw"]
     if cached is not None and now - _live_cache["ts"] < _ONEX_LIVE_TTL_S:
@@ -1670,10 +1699,46 @@ async def onex_live_raw() -> list[dict]:
             return None
         return data if isinstance(data, list) else None
 
-    data1, data2 = await asyncio.gather(
-        _one(f"{_ONEX_FEED}/games1x2", _ONEX_GAMES1X2_PARAMS),
-        _one(f"{_ONEX_FEED}/topGamesByStat", _ONEX_TOP_PARAMS),
-    )
+    data1: list | None = None
+    data2: list | None = None
+    if now < _onex_direct_down_until:
+        log.info("[onexbet] direct mirror down (breaker %.0fs left) — "
+                 "Vercel only", _onex_direct_down_until - now)
+    else:
+        try:
+            data1, data2 = await asyncio.wait_for(asyncio.gather(
+                _one(f"{_ONEX_FEED}/games1x2", _ONEX_GAMES1X2_PARAMS),
+                _one(f"{_ONEX_FEED}/topGamesByStat", _ONEX_TOP_PARAMS),
+            ), timeout=_ONEX_DIRECT_TIMEOUT_S)
+        except Exception:
+            data1 = data2 = None
+        if data1 is None and data2 is None:
+            _onex_direct_down_until = now + _ONEX_DIRECT_BREAKER_S
+            log.warning("[onexbet] direct mirror failed — breaker %.0fs, "
+                        "Vercel fallback", _ONEX_DIRECT_BREAKER_S)
+        else:
+            _onex_direct_down_until = 0.0
+    if data1 is None and data2 is None:
+        # Both direct legs failed: the mirror black-holes the VM's
+        # IP for hours at a time (29 Nov 2026 — the Deportivo vs
+        # Barcelona panel froze at 0:00 for exactly this reason),
+        # while Vercel's egress still reaches it. Fall back to
+        # the Vercel proxy's raw lists — same games1x2 +
+        # topGamesByStat shape, un-normalized — so the tick and
+        # the auto-watch keep working. A failed fallback is the
+        # same as before: both lists None, fetch_ok False.
+        try:
+            raw = await hc.get(_ONEX_VERCEL_RAW, {}, None,
+                               cache_key="", provider="onexbet")
+        except Exception as exc:
+            log.warning("[onexbet] Vercel raw fallback failed (%s)",
+                        type(exc).__name__)
+            raw = None
+        if isinstance(raw, dict):
+            if isinstance(raw.get("games1x2"), list):
+                data1 = raw["games1x2"]
+            if isinstance(raw.get("top"), list):
+                data2 = raw["top"]
     # Did the fetch itself succeed? Either list arriving is a
     # success — even an empty list is real data (nothing live).
     # Both failing is a fetch error, and the caller must not read

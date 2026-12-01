@@ -10,6 +10,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 import discord
 import maintenance
+import streamlink
 from normalizer import (base_team_name, is_reserve_team,
                         is_simulated_game, team_name_matches)
 from providers import free_fixtures_for_day
@@ -20,6 +21,9 @@ STATE_PATH = Path(__file__).resolve().with_name("barcelona_reminders.json")
 POLL_SECONDS = 300
 LOOKAHEAD_DAYS = 8
 GENERAL_CHANNEL_ID = int(os.getenv("BARCELONA_REMINDER_CHANNEL_ID", "0"))
+# The match link goes here only, never #general (user, 29 Nov 2026).
+# Same id as scoreboard.TEST_CHANNEL_ID.
+TEST_CHANNEL_ID = 1572145824530563185
 last_poll_at: datetime | None = None
 last_poll_result: dict | None = None
 last_failure_alert_at: datetime | None = None
@@ -183,6 +187,40 @@ async def _general_channels(bot: discord.Client) -> list[discord.abc.Messageable
     log.warning('[barcelona] configured reminder channel is unavailable or not writable')
     return []
 
+async def _send_test_channel_link(bot, match, kickoff) -> None:
+    """Send the match's Aayush TV link to the test channel only —
+    never #general (user, 29 Nov 2026). Best-effort: a failed
+    lookup or send is logged and never affects the reminder
+    itself, which is already recorded as sent by the caller."""
+    try:
+        link = await streamlink.stream_link_for(match.get("home", ""),
+                                                match.get("away", ""))
+    except Exception as exc:
+        log.warning("[barcelona] stream link lookup failed (%s)",
+                    type(exc).__name__)
+        return
+    if not link:
+        return
+    local = kickoff.astimezone(NEPAL)
+    text = (
+        f"▶ Watch live: **{match.get('home', 'TBD')} vs "
+        f"{match.get('away', 'TBD')}**\n"
+        f"Kickoff {local.strftime('%a %d %b, %I:%M %p')} Nepal time\n"
+        f"{link}"
+    )
+    try:
+        channel = bot.get_channel(TEST_CHANNEL_ID)
+        if channel is None:
+            channel = await asyncio.wait_for(
+                bot.fetch_channel(TEST_CHANNEL_ID), 20)
+        await asyncio.wait_for(
+            channel.send(text,
+                         allowed_mentions=discord.AllowedMentions.none()),
+            30)
+    except Exception as exc:
+        log.warning("[barcelona] test-channel link send failed (%s)",
+                    type(exc).__name__)
+
 async def _deliver(bot, match, kickoff, now) -> str:
     # Maintenance mode: do not send, and do not mark sent or
     # pending — the next poll retries after the resume, so the
@@ -226,6 +264,7 @@ async def _deliver(bot, match, kickoff, now) -> str:
     state["sent"].append(marker)
     state["pending"].pop(marker, None)
     _save_state(state)
+    await _send_test_channel_link(bot, match, kickoff)
     return "sent"
 
 async def poll_once(bot, now=None) -> dict:

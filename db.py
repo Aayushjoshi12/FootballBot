@@ -377,6 +377,17 @@ async def record_event(event_key: str, game_id: str, channel_id: int,
     return cur.rowcount == 1
 
 
+async def get_events_for_game(game_id: str) -> list[dict]:
+    """Sent-event rows for one game, oldest first — the Timeline
+    fallback when the live chronoLine feed is unreachable."""
+    conn = _require_conn()
+    cur = await conn.execute(
+        "SELECT kind, text, created_ts FROM match_events "
+        "WHERE game_id=? ORDER BY created_ts ASC, rowid ASC",
+        (str(game_id),))
+    return [dict(r) for r in await cur.fetchall()]
+
+
 # ── Finished matches (Feature 6) ─────────────────────────────────────────
 
 async def record_match(game_id: str, home: str, away: str, league: str,

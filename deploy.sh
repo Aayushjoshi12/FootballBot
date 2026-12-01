@@ -1,18 +1,30 @@
 #!/bin/bash
-# Deploy the Barça-only filter fix on the aayushbot VM.
+# Deploy the MERGED FootballBot update on the aayushbot VM:
+# Barça cyber-filter fix (a6b95e57) + VM local work 29 Nov 2026
+# (streamlink.py, _FEED_DOWN, MISSING_END_AFTER_S 900s, /watching label).
 # Run as root on the VM (Azure portal Run Command, or the user's VM terminal).
-# The 4 patched files must already be in /home/aayush7525/footballbot/ before
-# this runs — either copy them with the GitHub push (see README.md) and
-# `git pull`, or paste them in. This script verifies, cleans bad watches,
+# The merged files must already be in /home/aayush7525/footballbot/ — pull
+# them with `git pull` first. This script verifies, cleans bad watches,
 # restarts the bot and smoke-tests the matcher.
 set -u
 cd /home/aayush7525/footballbot/ || exit 1
 TS=$(date +%Y%m%d-%H%M%S)
 echo "== backup =="
-mkdir -p "backup-barca-filter-$TS"
-cp normalizer.py watch.py barcelona_reminder.py tests/test_watch.py "backup-barca-filter-$TS/"
+mkdir -p "backup-merged-$TS"
+cp normalizer.py watch.py barcelona_reminder.py bot.py db.py history.py providers.py streamlink.py tests/test_watch.py "backup-merged-$TS/"
 echo "== syntax check =="
-python3 -m py_compile normalizer.py watch.py barcelona_reminder.py tests/test_watch.py || exit 1
+python3 -m py_compile normalizer.py watch.py barcelona_reminder.py bot.py db.py history.py providers.py streamlink.py tests/test_watch.py || exit 1
+echo "== merge invariants (expected: football==3, simulated==2, barca-sim==1, 900==1) =="
+echo -n 'sport==football in watch.py (2 Barca filters + 1 momentum check): '
+grep -c '== "football"' watch.py
+echo -n "is_simulated_game(g) in watch.py: "
+grep -c 'not is_simulated_game(g)' watch.py
+echo -n "simulated rejection in _is_barcelona: "
+grep -c 'if is_simulated_game(match):' barcelona_reminder.py
+echo -n "MISSING_END_AFTER_S is 900: "
+grep -c 'MISSING_END_AFTER_S = 900' watch.py
+echo -n "streamlink module present: "
+ls streamlink.py
 echo "== matcher smoke test (must print ALL SMOKE OK) =="
 python3 - <<'EOF'
 from normalizer import team_name_matches, search_hit_blocked_by_reserve_rule, is_simulated_game

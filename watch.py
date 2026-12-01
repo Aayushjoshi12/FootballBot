@@ -65,6 +65,7 @@ from normalizer import (base_team_name, is_reserve_team,
                         search_hit_blocked_by_reserve_rule,
                         team_name_matches)
 import providers as prov
+import streamlink
 
 log = logging.getLogger("watch")
 NEPAL = ZoneInfo("Asia/Kathmandu")
@@ -102,8 +103,13 @@ TERMINAL_STATUSES: dict[str, tuple[str, str, str]] = {
 # terminal status (full-time / postponed / ...), handled where the
 # detail lands. A game that reappears before then resumes the SAME
 # panel; a tick whose fetch failed never counts at all (see
-# on_tick: it arrives as raw_games=None).
-MISSING_END_AFTER_S = 300.0
+# on_tick: it arrives as raw_games=None) — and neither does a tick
+# whose live list came back EMPTY (a flapping mirror returns empty
+# lists for minutes while the game is still live; 29 Nov the Barça
+# watch ended mid-match on exactly that). 900s (was 300s): the
+# live leg caps at 50 entries and the mirror flaps longer than 5
+# min, so 300s was too eager.
+MISSING_END_AFTER_S = 900.0
 
 # The AI model gets this long to resolve free text; on timeout the
 # caller falls back to the candidate list instead of hanging the
@@ -164,12 +170,16 @@ def format_stats_table(stats: list[dict] | None) -> list[str]:
 
 
 def render_detail(d: dict, level: str = DETAIL_SIMPLE,
-                  updated: str | None = None) -> str:
+                  updated: str | None = None,
+                  link: str | None = None) -> str:
     """One game's detail. Simple: score, clock, venue/weather/
     format/kickoff, game ID, goals + cards summary. Advanced:
     everything simple has + the full stats table and the cricket
     target/need/balls-left/run-rate. `updated` appends the panel's
-    Updated footer (a live panel's proof it is ticking)."""
+    Updated footer (a live panel's proof it is ticking). `link` is
+    the Aayush TV stream link (TVApp/Footybite) — shown under the
+    Game ID line, and it replaces the cinema videoId line, whose
+    path needs the browser-driver extension (disconnected)."""
     lines = [f"**{d.get('home', '?')} {_score_str(d)} {d.get('away', '?')}**"]
     if d.get("league"):
         lines.append(str(d["league"]))
@@ -189,8 +199,10 @@ def render_detail(d: dict, level: str = DETAIL_SIMPLE,
     gid = str(d.get("onex_id") or d.get("id") or "?")
     const = d.get("const_id")
     lines.append(f"Game ID: {gid}" + (f" · {const}" if const else ""))
+    if link:
+        lines.append(f"▶ Watch live: {link}")
     vid = d.get("video_id")
-    if vid:
+    if vid and not link:
         lines.append(
             f"Watch: https://aayushlife.live/stream.html?videoId={vid}")
     elif d.get("video"):
@@ -1189,10 +1201,8 @@ async def resolve_watch(text: str, model, channels: list[dict] | None = None) ->
     # fixture is not a match — the caller says the team is not
     # live (with its next fixture) instead — and the reserve team
     # is never a match (18 Nov 2026: Barcelona II panel in
-    # #general). Football only, too: the basketball club shares
-    # the name (22 Nov 2026: a Liga ACB game was picked for a
-    # Barcelona query). Other teams keep the old behaviour: an
-    # upcoming fixture can still be followed.
+    # #general). Other teams keep the old behaviour: an upcoming
+    # fixture can still be followed.
     barca_query = is_barca_query(q)
     if barca_query:
         grounding = [g for g in grounding
@@ -1309,12 +1319,18 @@ def _barca_already_watched(channel_id: int) -> bool:
     return False
 
 
-async def maybe_auto_watch_barca() -> dict | None:
+async def maybe_auto_watch_barca(bot: discord.Client | None = None) -> dict | None:
     """Start a SIMPLE watch for a live Barcelona game in #general.
     The game id comes from onex_search("Barcelona") against the
     live list — never invented; if Barcelona is not live, start
     nothing and stay silent. Returns the started game or None.
-    Never raises — a failed search just skips this check."""
+    Never raises — a failed search just skips this check. When the
+    watch starts, a Watch link to Aayush TV goes to #general
+    (user, 29 Nov 2026 — general only tonight) — TVApp
+    first, Footybite fallback — so the kickoff notification
+    carries the match link; no link is sent when no stream is
+    known for the match. The reminder link stays on the test
+    channel for now (barcelona_reminder._send_test_channel_link)."""
     if await maintenance.is_on():
         return None
     global _barca_last_check
@@ -1361,6 +1377,14 @@ async def maybe_auto_watch_barca() -> dict | None:
     log.info("[barca-watch] auto-watch started %s vs %s (game %s) "
              "in channel %s", started["home"], started["away"],
              started["game_id"], channel_id)
+    if bot is not None:
+        link = await streamlink.stream_link_for(started["home"],
+                                                started["away"])
+        if link:
+            await _send_to_channel(
+                bot, channel_id,
+                f"▶ Watch live: **{started['home']} vs "
+                f"{started['away']}**\n{link}")
     return started
 
 
@@ -1535,10 +1559,24 @@ async def start_watch(channel_id: int, entry: dict, level: str,
         "panel_timer_sec": kept.get("panel_timer_sec"),
         "panel_timer_ts": kept.get("panel_timer_ts") or 0.0,
     }
+    # The stream link for this match, resolved once here so every
+    # caller that starts a watch can send it: /watch (live or in
+    # advance), the /ask ▶ Watch / Follow buttons, and the
+    # auto-watch. Same link every time (TVApp first, Footybite
+    # fallback, 30-min cache); None when no stream is known yet
+    # (a match days away is not in the minter catalogs) — then
+    # the caller just sends no link. Never raises.
+    link = await streamlink.stream_link_for(detail.get("home", ""),
+                                            detail.get("away", ""))
+    # Keep the link on the watch itself, so the tick's panel
+    # renders show it (render_panel / render_detail via
+    # _render_panel_view) — not just the /watch reply.
+    _watches[(channel_id, game_id)]["link"] = link
     return {"game_id": game_id, "home": detail.get("home", ""),
             "away": detail.get("away", ""), "league": detail.get("league", ""),
             "status": detail.get("status", ""), "detail": level,
-            "live_detail": detail, "panel_exists": panel_exists}
+            "live_detail": detail, "panel_exists": panel_exists,
+            "link": link}
 
 
 async def set_panel_message(channel_id: int, game_id: str,
@@ -1567,13 +1605,15 @@ async def post_panel_now(bot, channel_id: int, game_id: str,
 
 async def register_game_panel(channel_id: int, game_id: str,
                               message_id: int, body: str,
-                              detail: dict, level: str) -> bool:
+                              detail: dict, level: str,
+                              link: str | None = None) -> bool:
     """Turn a /game reply into a live panel: the same 1s tick
     edits this message in place (score + MM:SS clock) while the
     game is live, but no event alerts are sent — Follow switches
     alerts on later. False when the game already has a panel in
     this channel (the reply stays a static detail card instead of
-    a second ticking message)."""
+    a second ticking message). `link` is the Aayush TV stream
+    link, kept on the entry so the tick's renders show it."""
     game_id = str(game_id)
     if (channel_id, game_id) in _watches:
         return False
@@ -1596,6 +1636,7 @@ async def register_game_panel(channel_id: int, game_id: str,
         "panel_momentum": None, "panel_momentum_ts": 0.0,
         "last_panel_edit": 0.0,
         "panel_timer_sec": None, "panel_timer_ts": 0.0,
+        "link": link,
     }
     return True
 
@@ -1788,24 +1829,27 @@ def live_watch_count(channel_id: int) -> int:
         and is_panel_live((w.get("snapshot") or {}).get("status")))
 
 
-def _watching_text(rows: list[dict]) -> str:
+def _watching_text(rows: list[dict], label: str | None = None) -> str:
     """The /watching text from already-fetched rows — the SAME
     text the /watching command and the Watching button show, so
     they can never drift apart. Header: live count + each
     game's refresh interval (the divide rule); one row per
     watched game (teams, score, clock/overs, alerts on/off,
     detail level, game ID); upcoming games say "not refreshing
-    yet". No games at all: the short "use /watch" line."""
+    yet". No games at all: the short "use /watch" line. `label`
+    names another channel when /watching lists it from elsewhere
+    ("<#222>"); None keeps "this channel"."""
+    where = label or "this channel"
     if not rows:
-        return ("No games watched in this channel. "
+        return (f"No games watched in {where}. "
                 "Use `/watch <game>` to follow one.")
     live = [r for r in rows
             if is_panel_live((r.get("snapshot") or {}).get("status"))]
     n = len(live)
     if n:
         each = "every second" if n == 1 else f"every {n}s"
-        lines = [f"👀 **{n} game{'s' if n > 1 else ''} refreshing in this "
-                 f"channel — each about {each}**\n"]
+        lines = [f"👀 **{n} game{'s' if n > 1 else ''} refreshing in {where} — "
+                 f"each about {each}**\n"]
     else:
         lines = [f"👀 **No games refreshing yet** — {len(rows)} watched, "
                  f"starting later\n"]
@@ -1837,12 +1881,13 @@ def _watching_text(rows: list[dict]) -> str:
     return "\n".join(lines)
 
 
-async def render_watching(channel_id: int) -> str:
+async def render_watching(channel_id: int, label: str | None = None) -> str:
     """The /watching text for a channel — fetched rows rendered
     by _watching_text, the same text the Watching button shows,
-    so the command and the button can never drift apart."""
+    so the command and the button can never drift apart. `label`
+    names the channel when /watching lists another channel."""
     rows = await list_channel_watches(channel_id, include_view_only=True)
-    return _watching_text(rows)
+    return _watching_text(rows, label=label)
 
 
 def live_line(d: dict) -> str:
@@ -1884,13 +1929,16 @@ def _updated_footer(updated: str | None) -> str:
 
 
 def render_panel(d: dict, clock: str | None = None,
-                 updated: str | None = None) -> str:
+                 updated: str | None = None,
+                 link: str | None = None) -> str:
     """One game's live panel: league header, score, ticking clock
     (or overs / Innings break for cricket), Game ID line so the
     panel buttons keep resolving. The panel is edited in place on
     every tick — routine changes never send a new message. Pass
     clock=None to use the detail's own clock (one-off refreshes);
-    the tick passes the locally ticking MM:SS."""
+    the tick passes the locally ticking MM:SS. `link` is the Aayush
+    TV stream link for this match (TVApp/Footybite), shown under
+    the Game ID line when known."""
     status = str(d.get("status") or "")
     league = str(d.get("league") or "")
     if status == "FT":
@@ -1916,6 +1964,8 @@ def render_panel(d: dict, clock: str | None = None,
     gid = str(d.get("onex_id") or d.get("id") or "?")
     const = d.get("const_id")
     lines.append(f"Game ID: {gid}" + (f" · {const}" if const else ""))
+    if link:
+        lines.append(f"▶ Watch live: {link}")
     return "\n".join(lines) + _updated_footer(updated)
 
 
@@ -2058,13 +2108,14 @@ def _render_panel_view(detail: dict, watch: dict, clock: str,
         ticking["clock"] = clock
         return render_detail(ticking,
                              watch.get("detail") or DETAIL_SIMPLE,
-                             updated=updated)
+                             updated=updated, link=watch.get("link"))
     if kind == "analytics":
         ticking = _with_static(dict(detail), watch)
         ticking["clock"] = clock
         return render_analytics(ticking, watch.get("panel_momentum"),
                                 updated=updated)
-    return render_panel(detail, clock, updated=updated)
+    return render_panel(detail, clock, updated=updated,
+                        link=watch.get("link"))
 
 
 async def _refresh_panel(bot: discord.Client, channel_id: int,
@@ -2240,16 +2291,24 @@ async def delete_panel_message(bot: discord.Client | None,
         return False
 
 
-async def _fetch_live_detail(game_id: str) -> dict | None:
+_FEED_DOWN = object()  # _fetch_live_detail sentinel: the live list itself could not be fetched
+
+
+async def _fetch_live_detail(game_id: str):
     """Current detail for a game via onex_search (tick cache, fast).
     None when the game is gone from the live list — a score-less
-    gameInfo-only detail is not live data either."""
+    gameInfo-only detail is not live data either. _FEED_DOWN when
+    the live list itself could not be fetched (mirror down): the
+    game may still be live, so callers must not report it as
+    ended — they say the scores can't be reached instead."""
     try:
         result = await prov.onex_search(str(game_id))
     except Exception as exc:
         log.warning("[watch] live detail fetch failed for %s (%s)",
                     game_id, type(exc).__name__)
-        return None
+        return _FEED_DOWN
+    if prov._live_cache.get("fetch_ok") is False:
+        return _FEED_DOWN
     detail = (result or {}).get("detail")
     if detail is None:
         return None
@@ -2406,6 +2465,13 @@ async def _switch_panel_view(interaction: discord.Interaction,
     # the followup below must not be ephemeral.
     await interaction.response.defer()
     detail = await _fetch_live_detail(game_id)
+    if detail is _FEED_DOWN:
+        _tap_log(interaction, button, game_id,
+                 "failed: feed down")
+        await interaction.followup.send(
+            "Can't reach the live scores right now — try again in a bit.",
+            ephemeral=True)
+        return
     if detail is None:
         _tap_log(interaction, button, game_id,
                  "failed: game no longer live")
@@ -2664,36 +2730,71 @@ class WatchAlertView(discord.ui.View):
                 "Could not tell which game this is.", ephemeral=True)
             return
         detail = await _fetch_live_detail(game_id)
+        events: list = []
+        if detail is not None and detail is not _FEED_DOWN:
+            try:
+                gid = int(game_id)
+            except (TypeError, ValueError):
+                _tap_log(interaction, "Timeline", game_id,
+                         "failed: bad game id")
+                await interaction.followup.send(
+                    "Could not read this game's timeline.", ephemeral=True)
+                return
+            try:
+                events = await prov.onex_events(
+                    gid, detail.get("home", ""), detail.get("away", ""))
+            except Exception:
+                events = []
+        if events:
+            lines = [f"**{detail.get('home', '?')} {_score_str(detail)} "
+                     f"{detail.get('away', '?')}** — timeline\n"]
+            for ev in sorted(events, key=lambda e: e.get("minute_int") or 0):
+                lines.append(f"{ev.get('icon', '')} **{ev.get('minute', '?')}'** "
+                             f"{ev.get('detail', '')} — {ev.get('player', '')} "
+                             f"({ev.get('team', '')})")
+            await interaction.followup.send("\n".join(lines)[:2000])
+            _tap_log(interaction, "Timeline", game_id, "sent new message")
+            return
+        # No live timeline: the chronoLine feed is the one call
+        # the Vercel fallback does not carry, so it is empty
+        # whenever the direct mirror is blocked — even when the
+        # tick already saw the goals and sent their alerts.
+        # Fall back to the events the bot itself recorded
+        # (match_events), so Timeline shows the goals instead
+        # of claiming there are none.
+        recorded = await history.events_for_game(game_id)
+        if recorded:
+            if detail is not None and detail is not _FEED_DOWN:
+                header = (f"**{detail.get('home', '?')} {_score_str(detail)} "
+                          f"{detail.get('away', '?')}** — timeline\n")
+            else:
+                watch = _watches.get(
+                    (getattr(interaction, "channel_id", None), game_id)) or {}
+                header = (f"**{watch.get('home') or '?'} vs "
+                          f"{watch.get('away') or '?'}** — timeline\n")
+            lines = [header] + [str(r.get("text", "")) for r in recorded
+                                if str(r.get("text", "")).strip()]
+            await interaction.followup.send("\n".join(lines)[:2000])
+            _tap_log(interaction, "Timeline", game_id,
+                     "sent recorded timeline")
+            return
+        if detail is _FEED_DOWN:
+            _tap_log(interaction, "Timeline", game_id,
+                     "failed: feed down")
+            await interaction.followup.send(
+                "Can't reach the live scores right now — try again in a bit.",
+                ephemeral=True)
+            return
         if detail is None:
             _tap_log(interaction, "Timeline", game_id,
                      "failed: game no longer live")
             await interaction.followup.send(
                 "That game is no longer live.", ephemeral=True)
             return
-        try:
-            gid = int(game_id)
-        except (TypeError, ValueError):
-            _tap_log(interaction, "Timeline", game_id,
-                     "failed: bad game id")
-            await interaction.followup.send(
-                "Could not read this game's timeline.", ephemeral=True)
-            return
-        events = await prov.onex_events(
-            gid, detail.get("home", ""), detail.get("away", ""))
-        if not events:
-            _tap_log(interaction, "Timeline", game_id,
-                     "no timeline events yet")
-            await interaction.followup.send(
-                "No timeline events yet for this game.", ephemeral=True)
-            return
-        lines = [f"**{detail.get('home', '?')} {_score_str(detail)} "
-                 f"{detail.get('away', '?')}** — timeline\n"]
-        for ev in sorted(events, key=lambda e: e.get("minute_int") or 0):
-            lines.append(f"{ev.get('icon', '')} **{ev.get('minute', '?')}'** "
-                         f"{ev.get('detail', '')} — {ev.get('player', '')} "
-                         f"({ev.get('team', '')})")
-        await interaction.followup.send("\n".join(lines)[:2000])
-        _tap_log(interaction, "Timeline", game_id, "sent new message")
+        _tap_log(interaction, "Timeline", game_id,
+                 "no timeline events yet")
+        await interaction.followup.send(
+            "No timeline events yet for this game.", ephemeral=True)
 
     async def _on_simple(self, interaction: discord.Interaction):
         await _switch_panel_view(interaction, "detail",
@@ -2743,6 +2844,13 @@ class WatchAlertView(discord.ui.View):
                 f"and cards. The live panel keeps ticking here.")
             return
         detail = await _fetch_live_detail(game_id)
+        if detail is _FEED_DOWN:
+            _tap_log(interaction, "Follow", game_id,
+                     "failed: feed down")
+            await interaction.followup.send(
+                "Can't reach the live scores right now — try again in a bit.",
+                ephemeral=True)
+            return
         if detail is None:
             _tap_log(interaction, "Follow", game_id,
                      "failed: game no longer live")
@@ -2764,7 +2872,9 @@ class WatchAlertView(discord.ui.View):
         await interaction.followup.send(
             f"👀 Watching **{started['home']} vs {started['away']}** — "
             f"a live panel in this channel ticks every second; simple "
-            f"alerts only when the game changes.")
+            f"alerts only when the game changes."
+            + (f"\n▶ Watch live: {started['link']}"
+               if started.get("link") else ""))
 
     async def _on_unfollow(self, interaction: discord.Interaction):
         # Unfollow confirms with a NEW channel message (was
@@ -3045,6 +3155,13 @@ class WatchGameButton(discord.ui.DynamicItem[discord.ui.Button],
                 f"and cards. The live panel keeps ticking here.")
             return
         detail = await _fetch_live_detail(game_id)
+        if detail is _FEED_DOWN:
+            _tap_log(interaction, "Watch", game_id,
+                     "failed: feed down")
+            await interaction.followup.send(
+                "Can't reach the live scores right now — try again in a bit.",
+                ephemeral=True)
+            return
         if detail is None:
             _tap_log(interaction, "Watch", game_id,
                      "failed: game no longer live")
@@ -3066,7 +3183,9 @@ class WatchGameButton(discord.ui.DynamicItem[discord.ui.Button],
         await interaction.followup.send(
             f"👀 Watching **{started['home']} vs {started['away']}** — "
             f"a live panel in this channel ticks every second; simple "
-            f"alerts only when the game changes.")
+            f"alerts only when the game changes."
+            + (f"\n▶ Watch live: {started['link']}"
+               if started.get("link") else ""))
 
 
 class AskWatchView(discord.ui.View):
@@ -3280,7 +3399,7 @@ async def _on_tick_locked(bot: discord.Client,
     # Barça auto-watch rides this same tick — no second poller.
     # It runs before the early return below so it also fires when
     # no game is watched yet.
-    await maybe_auto_watch_barca()
+    await maybe_auto_watch_barca(bot)
     await maybe_team_follow_check()
     _maybe_log_panel_cadence()
     if not _watches:
@@ -3305,10 +3424,16 @@ async def _on_tick_locked(bot: discord.Client,
         try:
             raw = by_id.get(game_id)
             if raw is None:
-                if raw_games is None:
-                    # The tick's fetch failed — an empty list here
+                if raw_games is None or not raw_games:
+                    # The tick's fetch failed, or the live list
+                    # came back EMPTY — a flapping mirror returns
+                    # empty lists for minutes while the game is
+                    # still live (29 Nov: the Barça watch ended
+                    # mid-match on exactly that). An empty list
                     # says nothing about the game, so this tick
                     # must never count toward ending the watch.
+                    # A game that really ended is caught once a
+                    # non-empty live list arrives without it.
                     continue
                 # Absent from a live list that DID arrive: the
                 # games1x2 feed caps at 50 entries, so a game can
@@ -3367,6 +3492,13 @@ async def _on_tick_locked(bot: discord.Client,
             detail = _detail_for_tick(raw, watch.get("fmt") or "")
             if detail is None:
                 continue
+            if not watch.get("link"):
+                # A watch that started before its link was stored
+                # (restart-loaded, /game panel): resolve once and
+                # keep it, so the panel shows the link from the
+                # next render. Cached 30 min; never raises.
+                watch["link"] = await streamlink.stream_link_for(
+                    watch.get("home", ""), watch.get("away", ""))
             # Momentum sample: real stat snapshots, one per 30s.
             if detail.get("sport") == "Football" and detail.get("stats"):
                 last = _last_momentum_snapshot.get(key, 0.0)

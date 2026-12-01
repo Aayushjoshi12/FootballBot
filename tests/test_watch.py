@@ -849,13 +849,28 @@ class TestOnTick(unittest.IsolatedAsyncioTestCase):
         # ...but a game gone for over MISSING_END_AFTER_S is over:
         # the "no longer live" notice goes out once and the watch
         # ends, exactly as the old 10-tick rule did — just later.
+        # The tick must carry a NON-empty live list without the
+        # game: an empty list says nothing about the game (29 Nov
+        # 2026: a flapping mirror's empty list ended the Barça
+        # watch mid-match), so it never counts toward ending.
+        self._seed_watch()
+        wmod._watches[(777, "771747666")]["missing_since"] = (
+            time.monotonic() - wmod.MISSING_END_AFTER_S - 1)
+        await wmod.on_tick(self.bot, self.games1x2[1:])
+        self.assertNotIn((777, "771747666"), wmod._watches)
+        self.assertEqual(len(self.channel.sent), 1)
+        self.assertIn("no longer live", self.channel.sent[0].content)
+
+    async def test_empty_list_never_ends_watch(self):
+        # An empty live list never ends a watch — even one already
+        # absent for over MISSING_END_AFTER_S. Only a non-empty
+        # list without the game ends it (29 Nov 2026).
         self._seed_watch()
         wmod._watches[(777, "771747666")]["missing_since"] = (
             time.monotonic() - wmod.MISSING_END_AFTER_S - 1)
         await wmod.on_tick(self.bot, [])
-        self.assertNotIn((777, "771747666"), wmod._watches)
-        self.assertEqual(len(self.channel.sent), 1)
-        self.assertIn("no longer live", self.channel.sent[0].content)
+        self.assertIn((777, "771747666"), wmod._watches)
+        self.assertEqual(len(self.channel.sent), 0)
 
     async def test_failed_fetch_never_counts_as_missing(self):
         # A tick whose fetch failed arrives as None: the game is
@@ -2978,9 +2993,12 @@ class TestOnTickEngine(unittest.IsolatedAsyncioTestCase):
         self._seed_watch()
         # Gone for over MISSING_END_AFTER_S, not merely a few ticks:
         # a short absence (feed truncation) must not end the watch.
+        # The tick must carry a NON-empty live list without the
+        # game — an empty list never counts toward ending it
+        # (29 Nov 2026: flapping mirror).
         wmod._watches[(777, "771747666")]["missing_since"] = (
             time.monotonic() - wmod.MISSING_END_AFTER_S - 1)
-        await wmod.on_tick(self.bot, [])
+        await wmod.on_tick(self.bot, self.games1x2[1:])
         self.assertNotIn((777, "771747666"), wmod._watches)
         self.assertEqual(len(self.channel.sent), 1)
         self.assertIn("no longer live", self.channel.sent[0].content)

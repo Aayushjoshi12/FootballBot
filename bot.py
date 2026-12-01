@@ -16,6 +16,7 @@ import barcelona_reminder
 import maintenance
 import notify_manager
 import scoreboard
+import streamlink
 from config import (
     DISCORD_BOT_TOKEN,
     ESPN_LEAGUE_MAP,
@@ -574,14 +575,21 @@ async def cmd_stopscoreboard(interaction: discord.Interaction):
 
 # ── /game ─────────────────────────────────────────────────────────────────────
 async def _send_game_detail(interaction: discord.Interaction,
-                            detail: dict, level: str) -> None:
+                            detail: dict, level: str,
+                            target: discord.TextChannel | None = None) -> None:
     """Send a /game detail reply and, when the game is live, make
     the reply itself the live panel: the shared 1s tick edits it
     in place (score + MM:SS clock) until full-time, with no new
     messages. When the game already has a panel in this channel
-    the reply stays a static detail card."""
+    the reply stays a static detail card. `target` posts the
+    detail in another channel instead (user, 29 Nov 2026 — run
+    /game from any channel for another channel); the confirmation
+    stays here, ephemeral. The panel carries the Aayush TV stream
+    link under the Game ID line when one is known."""
+    link = await streamlink.stream_link_for(detail.get("home", ""),
+                                            detail.get("away", ""))
     body = watch.render_detail(detail, level,
-                               updated=watch.now_npt_str())
+                               updated=watch.now_npt_str(), link=link)
     # The 👀 Watching label counts this game too when it is
     # live: the reply is about to become its live panel (see
     # register_game_panel below), so the count at send time is
@@ -589,30 +597,56 @@ async def _send_game_detail(interaction: discord.Interaction,
     _live_now = str(detail.get("status") or "") in (
         "1H", "2H", "ET", "PEN", "HT", "Live",
         "1st innings", "2nd innings")
+    status = str(detail.get("status") or "")
+    game_id = str(detail.get("onex_id") or detail.get("id") or "")
+    if target is not None and target.id != interaction.channel_id:
+        client = getattr(interaction, "client", None)
+        dest = client.get_channel(target.id) if client else None
+        if dest is None:
+            await interaction.followup.send(
+                f"Could not post in <#{target.id}> — I cannot see that channel.",
+                ephemeral=True)
+            return
+        msg = await dest.send(
+            body,
+            view=watch.WatchAlertView(
+                live_count=watch.live_watch_count(target.id)
+                + (1 if _live_now else 0)),
+            allowed_mentions=discord.AllowedMentions.none())
+        if status in ("1H", "2H", "ET", "PEN", "HT", "Live",
+                      "1st innings", "2nd innings") and game_id and msg is not None:
+            await watch.register_game_panel(
+                target.id, game_id, msg.id, body, detail, level,
+                link=link)
+        await interaction.followup.send(
+            f"Detail for **{detail.get('home', '?')} vs "
+            f"{detail.get('away', '?')}** posted in <#{target.id}>.",
+            ephemeral=True)
+        return
     msg = await interaction.followup.send(
         body,
         view=watch.WatchAlertView(
             live_count=watch.live_watch_count(interaction.channel_id)
             + (1 if _live_now else 0)),
         wait=True)
-    status = str(detail.get("status") or "")
     if status not in ("1H", "2H", "ET", "PEN", "HT", "Live",
                       "1st innings", "2nd innings"):
         return
-    game_id = str(detail.get("onex_id") or detail.get("id") or "")
     if not game_id or msg is None:
         return
     await watch.register_game_panel(
-        interaction.channel_id, game_id, msg.id, body, detail, level)
+        interaction.channel_id, game_id, msg.id, body, detail, level,
+        link=link)
 
 
 @bot.tree.command(name="game", description="Detail for one game — by ID or team name")
-@app_commands.describe(query="Team, league or game ID", detail="Simple or advanced detail")
+@app_commands.describe(query="Team, league or game ID", detail="Simple or advanced detail", channel="Channel to show the game in (default: this channel)")
 @app_commands.choices(detail=[
     app_commands.Choice(name="Simple", value="simple"),
     app_commands.Choice(name="Advanced", value="advanced"),
 ])
-async def cmd_game(interaction: discord.Interaction, query: str, detail: str = "simple"):
+async def cmd_game(interaction: discord.Interaction, query: str, detail: str = "simple",
+                   channel: discord.TextChannel | None = None):
     if not await _defer(interaction):
         return
     # A bare sport word ("football", "show any cricket game")
@@ -637,7 +671,8 @@ async def cmd_game(interaction: discord.Interaction, query: str, detail: str = "
             "Could not reach the live scores right now. Please try again shortly.")
         return
     if result.get("detail"):
-        await _send_game_detail(interaction, result["detail"], detail)
+        await _send_game_detail(interaction, result["detail"], detail,
+                                target=channel)
         return
     games = result.get("games") or []
     if watch.is_barca_query(query):
@@ -674,9 +709,11 @@ async def cmd_game(interaction: discord.Interaction, query: str, detail: str = "
         except Exception:
             again = {"detail": None}
         if again.get("detail"):
-            await _send_game_detail(interaction, again["detail"], detail)
+            await _send_game_detail(interaction, again["detail"], detail,
+                                    target=channel)
             return
-        await _send_game_detail(interaction, games[0], detail)
+        await _send_game_detail(interaction, games[0], detail,
+                                target=channel)
         return
     if games:
         await interaction.followup.send(watch.render_match_list(games))
@@ -844,6 +881,14 @@ async def cmd_watch(interaction: discord.Interaction, what: str,
         await interaction.followup.send(
             "Could not find that game right now.", ephemeral=True)
         return
+    # The stream link, resolved once by start_watch: it goes out
+    # with EVERY /watch reply — live or in advance, first watch
+    # or re-follow — so the user gets the same link every time
+    # he asks to watch a game. (The panel itself is edited by
+    # the 1s tick, so the link never lives in the panel body —
+    # for the live same-channel case it goes as its own message.)
+    link = started.get("link")
+    link_line = f"\n▶ Watch live: {link}" if link else ""
     # The game already has a live panel in this channel (a /game
     # reply): Follow switches its alerts on and the panel keeps
     # ticking — never a second panel message.
@@ -852,7 +897,7 @@ async def cmd_watch(interaction: discord.Interaction, what: str,
             f"🔔 Now following **{started['home']} vs {started['away']}** "
             f"({started['league']}) — the live panel in this channel "
             f"keeps ticking; {level} alerts only for goals, wickets "
-            f"and cards.{channel_note}", ephemeral=True)
+            f"and cards.{channel_note}{link_line}", ephemeral=True)
         return
     # The panel IS the reply when the game is live: one public
     # message in the target channel, ticking in place every
@@ -865,7 +910,8 @@ async def cmd_watch(interaction: discord.Interaction, what: str,
     if detail is not None and live_status in (
             "1H", "2H", "ET", "PEN", "HT", "Live",
             "1st innings", "2nd innings"):
-        panel = watch.render_panel(detail, updated=watch.now_npt_str())
+        panel = watch.render_panel(detail, updated=watch.now_npt_str(),
+                                   link=started.get("link"))
         view = watch.WatchAlertView(
             str(started["game_id"]),
             live_count=watch.live_watch_count(target.id))
@@ -875,6 +921,13 @@ async def cmd_watch(interaction: discord.Interaction, what: str,
             if msg is not None:
                 await watch.set_panel_message(
                     target.id, str(started["game_id"]), msg.id, panel)
+            if link:
+                try:
+                    await interaction.followup.send(
+                        f"▶ Watch live: **{started['home']} vs "
+                        f"{started['away']}**\n{link}")
+                except Exception:
+                    log.warning("[watch] watch-link send failed")
             return
         await watch.post_panel_now(
             getattr(interaction, "client", None), target.id,
@@ -882,21 +935,24 @@ async def cmd_watch(interaction: discord.Interaction, what: str,
         await interaction.followup.send(
             f"👀 Watching **{started['home']} vs {started['away']}** "
             f"({started['league']}) in <#{target.id}> — the live panel "
-            f"is there now.{channel_note}", ephemeral=True)
+            f"is there now.{channel_note}{link_line}", ephemeral=True)
         return
     await interaction.followup.send(
         f"👀 Watching **{started['home']} vs {started['away']}** "
         f"({started['league']}) in <#{target.id}> — a live panel there "
         f"updates every second; {level} alerts only for goals, wickets "
-        f"and cards.{channel_note}", ephemeral=True)
+        f"and cards.{channel_note}{link_line}", ephemeral=True)
 
 
 # ── /unwatch ──────────────────────────────────────────────────────────────────
 @bot.tree.command(name="unwatch", description="Remove a game — its live panel and alerts stop")
-@app_commands.describe(game="Game ID or team name")
-async def cmd_unwatch(interaction: discord.Interaction, game: str):
+@app_commands.describe(game="Game ID or team name", channel="Channel the game is watched in (default: this channel)")
+async def cmd_unwatch(interaction: discord.Interaction, game: str,
+                      channel: discord.TextChannel | None = None):
     await interaction.response.defer(ephemeral=True)
-    rows = await watch.list_channel_watches(interaction.channel_id,
+    target_id = channel.id if channel is not None else interaction.channel_id
+    target_mention = f" in <#{target_id}>" if channel is not None else " in this channel"
+    rows = await watch.list_channel_watches(target_id,
                                             include_view_only=True)
     q = (game or "").strip()
     picked = None
@@ -916,8 +972,8 @@ async def cmd_unwatch(interaction: discord.Interaction, game: str):
             return
     if picked is None:
         await interaction.followup.send(
-            f"No watched game matches '{game}' in this channel. "
-            "Use `/watching` to see what is watched here.", ephemeral=True)
+            f"No watched game matches '{game}'{target_mention}. "
+            "Use `/watching` to see what is watched there.", ephemeral=True)
         return
     # Full remove — not just alerts off. The panel stops
     # ticking, its message is deleted (best effort), and the
@@ -926,21 +982,26 @@ async def cmd_unwatch(interaction: discord.Interaction, game: str):
     # panel keeps ticking), and /watch's unfollow action too.
     await watch.delete_panel_message(
         getattr(interaction, "client", None),
-        interaction.channel_id, picked["game_id"])
+        target_id, picked["game_id"])
     entry = await watch.remove_watch(
-        interaction.channel_id, picked["game_id"])
+        target_id, picked["game_id"])
     if entry:
-        await interaction.followup.send(
-            f"🗑️ Removed **{entry['home']} vs {entry['away']}** — "
-            f"it is no longer refreshing in this channel.",
-            ephemeral=True)
+        if channel is not None:
+            text = (f"🗑️ Removed **{entry['home']} vs {entry['away']}** "
+                    f"in <#{target_id}> — it is no longer refreshing there.")
+        else:
+            text = (f"🗑️ Removed **{entry['home']} vs {entry['away']}** — "
+                    f"it is no longer refreshing in this channel.")
+        await interaction.followup.send(text, ephemeral=True)
     else:
         await interaction.followup.send("That watch is already gone.", ephemeral=True)
 
 
 # ── /watching ─────────────────────────────────────────────────────────────────
 @bot.tree.command(name="watching", description="Games this channel is following")
-async def cmd_watching(interaction: discord.Interaction):
+@app_commands.describe(channel="Channel to list (default: this channel)")
+async def cmd_watching(interaction: discord.Interaction,
+                       channel: discord.TextChannel | None = None):
     # The text lives in watch.render_watching — the 👀 Watching
     # button shows exactly this, from the same helper, so the
     # command and the button can never drift apart.
@@ -948,8 +1009,11 @@ async def cmd_watching(interaction: discord.Interaction):
     # slow Discord must not leave the command unanswered.
     if not await _defer(interaction, ephemeral=True):
         return
+    target_id = channel.id if channel is not None else interaction.channel_id
     await interaction.followup.send(
-        await watch.render_watching(interaction.channel_id),
+        await watch.render_watching(
+            target_id,
+            label=(f"<#{target_id}>" if channel is not None else None)),
         ephemeral=True)
 
 

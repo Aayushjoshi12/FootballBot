@@ -61,6 +61,18 @@ async def record_sent_event(event_key: str, game_id: str, channel_id: int,
         return True
 
 
+async def events_for_game(game_id: str) -> list[dict]:
+    """Events the bot itself already sent for this game — the
+    Timeline fallback when the live feed carries no timeline.
+    Never raises; [] on any failure."""
+    try:
+        return await db.get_events_for_game(game_id)
+    except Exception as exc:
+        log.warning("[history] events_for_game failed (%s)",
+                    type(exc).__name__)
+        return []
+
+
 async def record_match_result(game_id: str, home: str, away: str,
                               league: str, sport: str,
                               final_home, final_away, status: str,

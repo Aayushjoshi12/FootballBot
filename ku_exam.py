@@ -260,6 +260,24 @@ async def _post(bot, post: dict, fetch, latest: bool = False,
 
 async def poll_once(bot, fetch=None, state_path: Path = STATE_PATH,
                     manual: bool = False, download=None) -> dict:
+    """Serialized check/post/state. Concurrent auto+manual (or two
+    manual) calls coalesce: the waiter never re-posts a result the
+    in-flight call just posted. A later, separate manual call still
+    posts the latest again on purpose."""
+    lock = getattr(bot, "_ku_exam_lock", None)
+    if lock is None:
+        lock = asyncio.Lock()
+        bot._ku_exam_lock = lock
+    coalesce = lock.locked()
+    async with lock:
+        return await _poll_once_locked(
+            bot, fetch, state_path, manual=manual, download=download,
+            coalesce=coalesce)
+
+
+async def _poll_once_locked(bot, fetch=None, state_path: Path = STATE_PATH,
+                            manual: bool = False, download=None,
+                            coalesce: bool = False) -> dict:
     """One check. Automatic: post only new. Manual (/ku-result): post
     new ones, or the latest result labelled latest if none are new."""
     posts = await _fetch_json_retry(LIST_URL, fetch)
@@ -270,7 +288,7 @@ async def poll_once(bot, fetch=None, state_path: Path = STATE_PATH,
         _save_state({"seen": [int(p["id"]) for p in results]}, state_path)
         log.info("[ku] baselined %d existing result(s); watching for new",
                  len(results))
-        if manual and results:
+        if manual and results and not coalesce:
             if not channel_id():
                 return {"baselined": len(results), "posted": 0,
                         "refused_channel": True}
@@ -281,6 +299,8 @@ async def poll_once(bot, fetch=None, state_path: Path = STATE_PATH,
     new = sorted((p for p in results if int(p["id"]) not in seen),
                  key=lambda p: int(p["id"]))
     if not new:
+        if manual and results and coalesce:
+            return {"baselined": 0, "posted": 0, "coalesced": True}
         if manual and results:
             if not channel_id():
                 return {"baselined": 0, "posted": 0, "refused_channel": True}
@@ -321,6 +341,8 @@ async def poll_loop(bot) -> None:
 
 
 def ensure_running(bot) -> None:
+    """Exactly one watcher task ever: setup/on_ready/on_resumed may
+    all call this; a live task is never duplicated."""
     task = getattr(bot, "ku_exam_task", None)
     if task is None or task.done():
         bot.ku_exam_task = asyncio.create_task(

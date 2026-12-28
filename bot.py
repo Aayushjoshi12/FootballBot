@@ -136,8 +136,36 @@ class FootballBot(discord.Client):
     def __init__(self):
         super().__init__(intents=discord.Intents.default())
         self.tree = app_commands.CommandTree(self)
+        self._synced_guild_ids = set()
+        self._ku_interaction_ids = set()
         # Health monitor uptime (Feature 7).
         self.start_time = time.time()
+
+    async def _sync_commands_once(self):
+        """Register slash commands in ONE scope only: guild.
+
+        Previously setup_hook synced globally AND copy_global_to +
+        guild sync (repeated in on_ready), so every command existed
+        twice in autocomplete (global + guild) and could be invoked
+        as two registrations. Now: copy to each not-yet-synced
+        guild, sync that guild once, then delete the global
+        registrations and restore the local definitions (without
+        syncing them) so a future guild can still be copied.
+        Repeat on_ready for known guilds syncs nothing."""
+        pending = [g for g in self.guilds
+                   if g.id not in self._synced_guild_ids]
+        if not pending:
+            return
+        for guild in pending:
+            self.tree.copy_global_to(guild=guild)
+            await self.tree.sync(guild=guild)
+            self._synced_guild_ids.add(guild.id)
+            log.info("[bot] Synced current commands to %s", guild.name)
+        definitions = self.tree.get_commands()
+        self.tree.clear_commands(guild=None)
+        await self.tree.sync()  # deletes duplicate global registrations
+        for command in definitions:
+            self.tree.add_command(command, override=True)
 
     async def setup_hook(self):
         await db.init()
@@ -161,12 +189,9 @@ class FootballBot(discord.Client):
         # reason — they must keep working after a restart, with
         # no in-memory view state.
         self.add_dynamic_items(watch.WatchGameButton)
-        await self.tree.sync()
-        # Global updates can take up to an hour to appear.  This bot is used
-        # in a small set of servers, so also perform an immediate guild sync.
-        for guild in self.guilds:
-            self.tree.copy_global_to(guild=guild)
-            await self.tree.sync(guild=guild)
+        # Guild-scope only (see _sync_commands_once): syncing global
+        # too made every command appear twice in autocomplete.
+        await self._sync_commands_once()
         barcelona_reminder.ensure_running(self)
         scoreboard.ensure_running(self)
         ku_exam.ensure_running(self)
@@ -176,10 +201,7 @@ class FootballBot(discord.Client):
         barcelona_reminder.ensure_running(self)
         ku_exam.ensure_running(self)
         log.info("[bot] Ready as %s", self.user)
-        for guild in self.guilds:
-            self.tree.copy_global_to(guild=guild)
-            await self.tree.sync(guild=guild)
-            log.info("[bot] Synced current commands to %s", guild.name)
+        await self._sync_commands_once()
         await self.change_presence(activity=discord.Game("⚽ Football Live"))
 
     async def on_resumed(self):
@@ -530,6 +552,13 @@ async def cmd_live(interaction: discord.Interaction):
 @bot.tree.command(name="ku-result",
                   description="Check KU exam results now (test channel only)")
 async def ku_result_cmd(interaction: discord.Interaction):
+    # One interaction = one post, even if Discord/gateway redelivers.
+    if interaction.id in bot._ku_interaction_ids:
+        log.warning("[ku] duplicate interaction %s ignored", interaction.id)
+        return
+    bot._ku_interaction_ids.add(interaction.id)
+    if len(bot._ku_interaction_ids) > 500:
+        bot._ku_interaction_ids = {interaction.id}
     if not scoreboard.is_scoreboard_channel(interaction.channel_id):
         await interaction.response.send_message(
             "KU exam results only post in the test channel.",
@@ -544,7 +573,8 @@ async def ku_result_cmd(interaction: discord.Interaction):
             "Could not reach exam.ku.edu.np right now — automatic "
             "checking is still on.", ephemeral=True)
         return
-    note = ("Latest result posted above." if result.get("latest")
+    note = ("Already posting that result above." if result.get("coalesced")
+            else "Latest result posted above." if result.get("latest")
             else f"Posted {result.get('posted', 0)} new result(s) above."
             if result.get("posted") else "No result found yet.")
     await interaction.followup.send(note, ephemeral=True)
@@ -1156,5 +1186,26 @@ async def cmd_history(interaction: discord.Interaction):
 # ENTRY POINT
 # ══════════════════════════════════════════════════════════════════════════
 
+def _acquire_single_instance_lock():
+    """Refuse a second bot process: two gateway sessions would each
+    handle the same slash command and watcher (duplicate posts).
+    Returns the lock fd to keep open, or None where flock is absent."""
+    try:
+        import fcntl
+    except ImportError:
+        return None
+    import os
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        ".footballbot.lock")
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        raise SystemExit("FootballBot already running; refusing duplicate")
+    return fd
+
+
 if __name__ == "__main__":
+    _instance_lock_fd = _acquire_single_instance_lock()
     bot.run(DISCORD_BOT_TOKEN, log_handler=None)

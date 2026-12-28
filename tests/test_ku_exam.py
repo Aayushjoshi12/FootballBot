@@ -214,3 +214,83 @@ def test_pdf_url_safety_and_download_validation(monkeypatch):
         raise AssertionError("oversize accepted")
     except ku_exam.PdfDownloadError as exc:
         assert "too large" in str(exc)
+
+
+def test_concurrent_auto_manual_new_posts_once(tmp_path):
+    state = tmp_path / "state.json"
+    bot = FakeBot()
+    asyncio.run(ku_exam.poll_once(bot, fetch_for([OLD]), state))  # baseline
+    base_fetch = fetch_for([NEW, OLD])
+
+    async def slow_fetch(url):
+        await asyncio.sleep(0.05)  # force overlap
+        return await base_fetch(url)
+
+    async def run_both():
+        return await asyncio.gather(
+            ku_exam.poll_once(bot, slow_fetch, state),                 # auto
+            ku_exam.poll_once(bot, slow_fetch, state, manual=True))    # manual
+
+    outs = asyncio.run(run_both())
+    assert sum(o["posted"] for o in outs) == 1
+    assert len(bot.channel.sent) == 1  # same new result, exactly once
+    # a later separate manual call still posts latest on purpose
+    out = asyncio.run(ku_exam.poll_once(bot, fetch_for([NEW, OLD]), state,
+                                        manual=True))
+    assert out["latest"] is True and len(bot.channel.sent) == 2
+
+
+def test_concurrent_manual_manual_posts_once(tmp_path):
+    state = tmp_path / "state.json"
+    bot = FakeBot()
+    asyncio.run(ku_exam.poll_once(bot, fetch_for([OLD]), state))
+    base_fetch = fetch_for([OLD])
+
+    async def slow_fetch(url):
+        await asyncio.sleep(0.05)
+        return await base_fetch(url)
+
+    async def run_both():
+        return await asyncio.gather(
+            ku_exam.poll_once(bot, slow_fetch, state, manual=True),
+            ku_exam.poll_once(bot, slow_fetch, state, manual=True))
+
+    outs = asyncio.run(run_both())
+    assert sum(o["posted"] for o in outs) == 1
+    assert len(bot.channel.sent) == 1
+
+
+def test_ensure_running_single_task():
+    class LoopBot(FakeBot):
+        def is_closed(self):
+            return False
+
+        async def wait_until_ready(self):
+            await asyncio.sleep(3600)
+
+    async def run():
+        bot = LoopBot()
+        ku_exam.ensure_running(bot)   # setup_hook
+        first = bot.ku_exam_task
+        ku_exam.ensure_running(bot)   # on_ready
+        ku_exam.ensure_running(bot)   # on_resumed / reconnect
+        assert bot.ku_exam_task is first
+        first.cancel()
+        try:
+            await first
+        except asyncio.CancelledError:
+            pass
+
+    asyncio.run(run())
+
+
+def test_single_command_registration_scope():
+    # bot.py must not sync global + guild (duplicate autocomplete):
+    # only _sync_commands_once may sync, guild first, then a global
+    # sync with cleared commands to delete old global registrations.
+    src = (Path(__file__).resolve().parents[1] / "bot.py").read_text()
+    assert src.count("self.tree.copy_global_to") == 1
+    assert src.count("await self.tree.sync()") == 1
+    assert "clear_commands(guild=None)" in src
+    assert src.count("await self._sync_commands_once()") == 2  # setup + ready
+    assert src.count('name="ku-result"') == 1

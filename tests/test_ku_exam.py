@@ -315,7 +315,7 @@ def test_single_command_registration_scope():
     assert src.count('name="ku-result"') == 1
 
 
-def test_auto_mentions_owner_manual_does_not(tmp_path, monkeypatch):
+def test_auto_and_manual_mention_owner(tmp_path, monkeypatch):
     monkeypatch.delenv("KU_EXAM_NOTIFY_USER_ID", raising=False)
     monkeypatch.delenv("MAINTENANCE_OWNER_ID", raising=False)
     state = tmp_path / "state.json"
@@ -327,12 +327,24 @@ def test_auto_mentions_owner_manual_does_not(tmp_path, monkeypatch):
     am = bot.channel.kwargs[0]["allowed_mentions"]
     assert am.everyone is False and am.roles is False
     assert [u.id for u in am.users] == [424242]
-    # manual latest: no self-ping
+    # manual latest: also mentions him, with PDF-capable post
     out = asyncio.run(ku_exam.poll_once(bot, fetch_for([NEW, OLD]), state,
                                         manual=True))
     assert out["latest"] is True
-    assert "<@" not in bot.channel.sent[1]
-    assert "allowed_mentions" not in bot.channel.kwargs[1]
+    assert bot.channel.sent[1].startswith("<@424242>")
+    am = bot.channel.kwargs[1]["allowed_mentions"]
+    assert am.everyone is False and am.roles is False
+    assert [u.id for u in am.users] == [424242]
+    # manual new result: mentions him too
+    state2 = tmp_path / "state2.json"
+    bot2 = FakeBot()
+    asyncio.run(ku_exam.poll_once(bot2, fetch_for([OLD]), state2))
+    out = asyncio.run(ku_exam.poll_once(bot2, fetch_for([NEW, OLD]), state2,
+                                        manual=True))
+    assert out["posted"] == 1
+    assert bot2.channel.sent[0].startswith("<@424242>")
+    am = bot2.channel.kwargs[0]["allowed_mentions"]
+    assert [u.id for u in am.users] == [424242]
     # env override wins over guild owner
     monkeypatch.setenv("KU_EXAM_NOTIFY_USER_ID", "777")
     assert ku_exam.notify_user_id(bot.channel) == 777

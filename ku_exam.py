@@ -22,11 +22,11 @@ Behaviour:
   - Test channel ONLY (same allowlist id as scoreboard.TEST_CHANNEL_ID).
     KU_EXAM_CHANNEL_ID / SCOREBOARD_CHANNEL_ID may confirm it, but any
     other configured channel is refused — this never posts to #general.
-  - Automatic new-result posts mention Aayush (guild owner, or
-    KU_EXAM_NOTIFY_USER_ID / MAINTENANCE_OWNER_ID when set) with
-    allowed_mentions restricted to that user, so Discord sends a
-    phone notification (subject to his Discord notification settings).
-    Manual /ku-result posts do not mention — he is already looking.
+  - Automatic and manual /ku-result posts (new and latest) mention
+    Aayush (guild owner, or KU_EXAM_NOTIFY_USER_ID /
+    MAINTENANCE_OWNER_ID when set) with allowed_mentions restricted
+    to that user, so Discord sends a phone notification (subject to
+    his Discord notification settings), with PDF(s) attached.
 """
 import asyncio
 import html
@@ -87,7 +87,7 @@ def channel_id() -> int:
 
 
 def notify_user_id(channel=None) -> int:
-    """User to mention on automatic posts (0 = no mention).
+    """User to mention on result posts (0 = no mention).
 
     KU_EXAM_NOTIFY_USER_ID wins, then existing MAINTENANCE_OWNER_ID,
     then the guild owner of the test channel — so no VM env is
@@ -288,7 +288,8 @@ async def _post(bot, post: dict, fetch, latest: bool = False,
     if uid:
         # Mention Aayush so Discord pushes a phone notification;
         # allowed_mentions restricted to him only (never @everyone).
-        text = f"<@{uid}> 🔔 new KU result!\n" + text
+        kind = "latest" if latest else "new"
+        text = f"<@{uid}> 🔔 {kind} KU result!\n" + text
         kwargs["allowed_mentions"] = discord.AllowedMentions(
             everyone=False, roles=False,
             users=[discord.Object(id=uid)])
@@ -334,7 +335,8 @@ async def _poll_once_locked(bot, fetch=None, state_path: Path = STATE_PATH,
             if not channel_id():
                 return {"baselined": len(results), "posted": 0,
                         "refused_channel": True}
-            await _post(bot, results[0], fetch, latest=True, download=download)
+            await _post(bot, results[0], fetch, latest=True, download=download,
+                        notify=True)
             return {"baselined": len(results), "posted": 1, "latest": True}
         return {"baselined": len(results), "posted": 0}
     seen = {int(i) for i in state["seen"]}
@@ -346,7 +348,8 @@ async def _poll_once_locked(bot, fetch=None, state_path: Path = STATE_PATH,
         if manual and results:
             if not channel_id():
                 return {"baselined": 0, "posted": 0, "refused_channel": True}
-            await _post(bot, results[0], fetch, latest=True, download=download)
+            await _post(bot, results[0], fetch, latest=True, download=download,
+                        notify=True)
             return {"baselined": 0, "posted": 1, "latest": True}
         return {"baselined": 0, "posted": 0}
     if not channel_id():
@@ -354,7 +357,7 @@ async def _poll_once_locked(bot, fetch=None, state_path: Path = STATE_PATH,
     posted = 0
     for post in new:
         await _post(bot, post, fetch, download=download,
-                    notify=not manual)
+                    notify=True)
         seen.add(int(post["id"]))
         _save_state({"seen": sorted(seen)}, state_path)  # durable per post
         posted += 1

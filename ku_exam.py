@@ -19,6 +19,11 @@ Behaviour:
   - Test channel ONLY (same allowlist id as scoreboard.TEST_CHANNEL_ID).
     KU_EXAM_CHANNEL_ID / SCOREBOARD_CHANNEL_ID may confirm it, but any
     other configured channel is refused — this never posts to #general.
+  - Automatic new-result posts mention Aayush (guild owner, or
+    KU_EXAM_NOTIFY_USER_ID / MAINTENANCE_OWNER_ID when set) with
+    allowed_mentions restricted to that user, so Discord sends a
+    phone notification (subject to his Discord notification settings).
+    Manual /ku-result posts do not mention — he is already looking.
 """
 import asyncio
 import html
@@ -73,6 +78,26 @@ def channel_id() -> int:
                 return 0
             return cid
     return TEST_CHANNEL_ID
+
+
+def notify_user_id(channel=None) -> int:
+    """User to mention on automatic posts (0 = no mention).
+
+    KU_EXAM_NOTIFY_USER_ID wins, then existing MAINTENANCE_OWNER_ID,
+    then the guild owner of the test channel — so no VM env is
+    required when Aayush owns the server.
+    """
+    for var in ("KU_EXAM_NOTIFY_USER_ID", "MAINTENANCE_OWNER_ID"):
+        raw = os.getenv(var, "").strip()
+        if raw:
+            try:
+                return int(raw)
+            except ValueError:
+                log.error("[ku] %s is not a user id; ignoring", var)
+                return 0
+    guild = getattr(channel, "guild", None)
+    owner_id = getattr(guild, "owner_id", None)
+    return int(owner_id) if owner_id else 0
 
 
 def _fetch_json(url: str):
@@ -215,7 +240,7 @@ def _save_state(state: dict, path: Path = STATE_PATH) -> None:
 
 
 async def _post(bot, post: dict, fetch, latest: bool = False,
-                download=None) -> None:
+                download=None, notify: bool = False) -> None:
     cid = channel_id()
     if not cid:
         raise RuntimeError("KU channel is not the test channel")
@@ -252,10 +277,19 @@ async def _post(bot, post: dict, fetch, latest: bool = False,
         total += len(data)
         files.append(discord.File(io.BytesIO(data), filename=filename))
     text = format_message(post, pdfs, latest=latest, notes=notes)
+    kwargs = {}
+    uid = notify_user_id(channel) if notify else 0
+    if uid:
+        # Mention Aayush so Discord pushes a phone notification;
+        # allowed_mentions restricted to him only (never @everyone).
+        text = f"<@{uid}> 🔔 new KU result!\n" + text
+        kwargs["allowed_mentions"] = discord.AllowedMentions(
+            everyone=False, roles=False,
+            users=[discord.Object(id=uid)])
     if files:
-        await channel.send(text, files=files)
+        await channel.send(text[:2000], files=files, **kwargs)
     else:
-        await channel.send(text)
+        await channel.send(text[:2000], **kwargs)
 
 
 async def poll_once(bot, fetch=None, state_path: Path = STATE_PATH,
@@ -311,7 +345,8 @@ async def _poll_once_locked(bot, fetch=None, state_path: Path = STATE_PATH,
         return {"baselined": 0, "posted": 0, "refused_channel": True}
     posted = 0
     for post in new:
-        await _post(bot, post, fetch, download=download)
+        await _post(bot, post, fetch, download=download,
+                    notify=not manual)
         seen.add(int(post["id"]))
         _save_state({"seen": sorted(seen)}, state_path)  # durable per post
         posted += 1

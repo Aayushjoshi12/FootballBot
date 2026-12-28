@@ -16,6 +16,17 @@ except ModuleNotFoundError:  # sandbox without discord.py: minimal stub
             self.fp, self.filename = fp, filename
 
     stub.File = _File
+
+    class _Object:
+        def __init__(self, id):
+            self.id = id
+
+    class _AllowedMentions:
+        def __init__(self, everyone=True, roles=True, users=True):
+            self.everyone, self.roles, self.users = everyone, roles, users
+
+    stub.Object = _Object
+    stub.AllowedMentions = _AllowedMentions
     sys.modules["discord"] = stub
 import ku_exam  # noqa: E402
 
@@ -34,13 +45,16 @@ FULL = {**NEW, "content": {"rendered":
 
 
 class FakeChannel:
-    def __init__(self):
+    def __init__(self, owner_id=424242):
         self.sent = []
         self.files = []
+        self.kwargs = []
+        self.guild = type("G", (), {"owner_id": owner_id})()
 
-    async def send(self, text, files=None):
+    async def send(self, text, files=None, **kwargs):
         self.sent.append(text)
         self.files.append(files or [])
+        self.kwargs.append(kwargs)
 
 
 class FakeBot:
@@ -294,3 +308,26 @@ def test_single_command_registration_scope():
     assert "clear_commands(guild=None)" in src
     assert src.count("await self._sync_commands_once()") == 2  # setup + ready
     assert src.count('name="ku-result"') == 1
+
+
+def test_auto_mentions_owner_manual_does_not(tmp_path, monkeypatch):
+    monkeypatch.delenv("KU_EXAM_NOTIFY_USER_ID", raising=False)
+    monkeypatch.delenv("MAINTENANCE_OWNER_ID", raising=False)
+    state = tmp_path / "state.json"
+    bot = FakeBot()  # guild owner 424242
+    asyncio.run(ku_exam.poll_once(bot, fetch_for([OLD]), state))
+    out = asyncio.run(ku_exam.poll_once(bot, fetch_for([NEW, OLD]), state))
+    assert out["posted"] == 1
+    assert bot.channel.sent[0].startswith("<@424242>")
+    am = bot.channel.kwargs[0]["allowed_mentions"]
+    assert am.everyone is False and am.roles is False
+    assert [u.id for u in am.users] == [424242]
+    # manual latest: no self-ping
+    out = asyncio.run(ku_exam.poll_once(bot, fetch_for([NEW, OLD]), state,
+                                        manual=True))
+    assert out["latest"] is True
+    assert "<@" not in bot.channel.sent[1]
+    assert "allowed_mentions" not in bot.channel.kwargs[1]
+    # env override wins over guild owner
+    monkeypatch.setenv("KU_EXAM_NOTIFY_USER_ID", "777")
+    assert ku_exam.notify_user_id(bot.channel) == 777

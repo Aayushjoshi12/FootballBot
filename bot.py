@@ -12,6 +12,7 @@ import db
 import health
 import history
 import http_client as hc
+import ku_exam
 import barcelona_reminder
 import maintenance
 import notify_manager
@@ -168,10 +169,12 @@ class FootballBot(discord.Client):
             await self.tree.sync(guild=guild)
         barcelona_reminder.ensure_running(self)
         scoreboard.ensure_running(self)
+        ku_exam.ensure_running(self)
         log.info("[bot] Setup complete.")
 
     async def on_ready(self):
         barcelona_reminder.ensure_running(self)
+        ku_exam.ensure_running(self)
         log.info("[bot] Ready as %s", self.user)
         for guild in self.guilds:
             self.tree.copy_global_to(guild=guild)
@@ -181,6 +184,7 @@ class FootballBot(discord.Client):
 
     async def on_resumed(self):
         barcelona_reminder.ensure_running(self)
+        ku_exam.ensure_running(self)
 
     async def close(self):
         reminder_task = getattr(self, "barcelona_task", None)
@@ -191,6 +195,10 @@ class FootballBot(discord.Client):
         if sb_task is not None:
             sb_task.cancel()
             await asyncio.gather(sb_task, return_exceptions=True)
+        ku_task = getattr(self, "ku_exam_task", None)
+        if ku_task is not None:
+            ku_task.cancel()
+            await asyncio.gather(ku_task, return_exceptions=True)
         await hc.close()
         await db.close()
         await super().close()
@@ -519,6 +527,29 @@ async def cmd_live(interaction: discord.Interaction):
 
 
 # ── /scoreboard ───────────────────────────────────────────────────────────────
+@bot.tree.command(name="ku-result",
+                  description="Check KU exam results now (test channel only)")
+async def ku_result_cmd(interaction: discord.Interaction):
+    if not scoreboard.is_scoreboard_channel(interaction.channel_id):
+        await interaction.response.send_message(
+            "KU exam results only post in the test channel.",
+            ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
+    try:
+        result = await ku_exam.poll_once(bot, manual=True)
+    except Exception as exc:
+        log.warning("[ku] manual check failed (%s)", type(exc).__name__)
+        await interaction.followup.send(
+            "Could not reach exam.ku.edu.np right now — automatic "
+            "checking is still on.", ephemeral=True)
+        return
+    note = ("Latest result posted above." if result.get("latest")
+            else f"Posted {result.get('posted', 0)} new result(s) above."
+            if result.get("posted") else "No result found yet.")
+    await interaction.followup.send(note, ephemeral=True)
+
+
 @bot.tree.command(name="scoreboard", description="Live scoreboard in the test channel (NPL + top games)")
 async def cmd_scoreboard(interaction: discord.Interaction):
     # Test channel only (incident 18 Nov 2026): never start a

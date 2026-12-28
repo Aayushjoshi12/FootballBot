@@ -17,4 +17,5 @@ venv/
 scoreboard.json
 scoreboard.json.bak
 barcelona_reminders.json
+ku_exam_state.json
 *.bak

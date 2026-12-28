@@ -5,6 +5,18 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+try:
+    import discord  # noqa: F401
+except ModuleNotFoundError:  # sandbox without discord.py: minimal stub
+    import types
+    stub = types.ModuleType("discord")
+
+    class _File:
+        def __init__(self, fp, filename=None):
+            self.fp, self.filename = fp, filename
+
+    stub.File = _File
+    sys.modules["discord"] = stub
 import ku_exam  # noqa: E402
 
 OLD = {"id": 11836, "date": "2026-12-23T18:46:23",
@@ -24,9 +36,11 @@ FULL = {**NEW, "content": {"rendered":
 class FakeChannel:
     def __init__(self):
         self.sent = []
+        self.files = []
 
-    async def send(self, text):
+    async def send(self, text, files=None):
         self.sent.append(text)
+        self.files.append(files or [])
 
 
 class FakeBot:
@@ -106,3 +120,97 @@ def test_manual_posts_latest_labelled(tmp_path):
     out = asyncio.run(ku_exam.poll_once(bot, fetch_for([NEW, OLD]), state,
                                         manual=True))
     assert out["posted"] == 1 and "New KU exam result" in bot.channel.sent[1]
+
+
+PDF_BYTES = b"%PDF-1.4 fake result"
+
+
+def _download_ok(url):
+    async def download(u):
+        assert u.startswith("https://exam.ku.edu.np/wp-content/uploads/")
+        return ku_exam._safe_filename(u), PDF_BYTES
+    return download
+
+
+def test_pdf_attached_auto_and_manual(tmp_path):
+    state = tmp_path / "state.json"
+    bot = FakeBot()
+    asyncio.run(ku_exam.poll_once(bot, fetch_for([OLD]), state))
+    out = asyncio.run(ku_exam.poll_once(
+        bot, fetch_for([NEW, OLD]), state, download=_download_ok(None)))
+    assert out["posted"] == 1
+    assert len(bot.channel.files[0]) == 1
+    assert bot.channel.files[0][0].filename == "Result.pdf"
+    assert bot.channel.files[0][0].fp.read() == PDF_BYTES
+    assert "Result.pdf" in bot.channel.sent[0]  # link fallback kept
+    # manual latest also attaches (NEW full content has the PDF)
+    out = asyncio.run(ku_exam.poll_once(
+        bot, fetch_for([NEW, OLD]), state, manual=True,
+        download=_download_ok(None)))
+    assert out["latest"] is True and len(bot.channel.files[1]) == 1
+
+
+def test_pdf_too_large_and_bad_content_fallback(tmp_path):
+    state = tmp_path / "state.json"
+    bot = FakeBot()
+    asyncio.run(ku_exam.poll_once(bot, fetch_for([OLD]), state))
+
+    async def too_large(url):
+        raise ku_exam.PdfDownloadError("PDF too large to attach")
+
+    out = asyncio.run(ku_exam.poll_once(
+        bot, fetch_for([NEW, OLD]), state, download=too_large))
+    assert out["posted"] == 1 and bot.channel.files[0] == []
+    assert "too large" in bot.channel.sent[0]
+    assert "Result.pdf" in bot.channel.sent[0]  # direct link fallback
+
+    async def bad(url):
+        raise ku_exam.PdfDownloadError("not a PDF file")
+
+    out = asyncio.run(ku_exam.poll_once(
+        bot, fetch_for([NEW, OLD]), state, manual=True, download=bad))
+    assert out["posted"] == 1 and "not a PDF" in bot.channel.sent[1]
+
+
+def test_pdf_url_safety_and_download_validation(monkeypatch):
+    evil = {"content": {"rendered":
+            '<a href="https://evil.example/x.pdf">a</a>'
+            '<a href="https://exam.ku.edu.np/other/x.pdf">b</a>'
+            '<a href="http://exam.ku.edu.np/wp-content/uploads/x.pdf">c</a>'}}
+    assert ku_exam.pdf_links(evil) == []
+    assert ku_exam._safe_filename(
+        "https://exam.ku.edu.np/wp-content/uploads/2026/12/My Result!.pdf"
+    ) == "My_Result.pdf"
+
+    class Resp:
+        def __init__(self, body, ctype="application/pdf", length=None):
+            self.body, self.headers = body, {"Content-Type": ctype}
+            if length is not None:
+                self.headers["Content-Length"] = str(length)
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def geturl(self):
+            return "https://exam.ku.edu.np/wp-content/uploads/2026/12/R.pdf"
+        def read(self, n=-1):
+            chunk, self.body = self.body[:n], self.body[n:]
+            return chunk
+
+    url = "https://exam.ku.edu.np/wp-content/uploads/2026/12/R.pdf"
+    monkeypatch.setattr(ku_exam.urllib.request, "urlopen",
+                        lambda req, timeout=0: Resp(PDF_BYTES))
+    assert ku_exam._download_pdf(url) == ("R.pdf", PDF_BYTES)
+    monkeypatch.setattr(ku_exam.urllib.request, "urlopen",
+                        lambda req, timeout=0: Resp(b"<html>no</html>"))
+    try:
+        ku_exam._download_pdf(url)
+        raise AssertionError("bad magic accepted")
+    except ku_exam.PdfDownloadError as exc:
+        assert "not a PDF" in str(exc)
+    monkeypatch.setattr(
+        ku_exam.urllib.request, "urlopen",
+        lambda req, timeout=0: Resp(PDF_BYTES, length=ku_exam.MAX_PDF_BYTES + 1))
+    try:
+        ku_exam._download_pdf(url)
+        raise AssertionError("oversize accepted")
+    except ku_exam.PdfDownloadError as exc:
+        assert "too large" in str(exc)

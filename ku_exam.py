@@ -12,8 +12,9 @@ Behaviour:
     are never spammed. State (seen post ids) is durable in
     ku_exam_state.json next to this file, written atomically, so a
     restart does not repost.
-  - A new result post id is posted once: title, date, notice link and
-    PDF link(s) when present. It is marked seen only after Discord
+  - A new result post id is posted once: title, date, notice link,
+    the actual result PDF file(s) attached, and PDF link(s) as
+    fallback. It is marked seen only after Discord
     accepts the message, so a failed send retries next poll.
   - Test channel ONLY (same allowlist id as scoreboard.TEST_CHANNEL_ID).
     KU_EXAM_CHANNEL_ID / SCOREBOARD_CHANNEL_ID may confirm it, but any
@@ -21,13 +22,16 @@ Behaviour:
 """
 import asyncio
 import html
+import io
 import json
 import logging
 import os
 import re
 import tempfile
+import urllib.parse
 import urllib.request
 from pathlib import Path
+
 
 log = logging.getLogger("ku_exam")
 
@@ -43,6 +47,15 @@ _RESULT_RE = re.compile(r"\bresults?\b", re.I)
 _PDF_RE = re.compile(r'href=["\']([^"\']+\.pdf(?:\?[^"\']*)?)["\']', re.I)
 _TAG_RE = re.compile(r"<[^>]+>")
 _MAX_SEEN = 500
+MAX_PDF_BYTES = 10 * 1024 * 1024      # conservative per-file cap
+MAX_TOTAL_BYTES = 25 * 1024 * 1024    # total attachments per message
+MAX_PDFS = 5
+_PDF_HOST = "exam.ku.edu.np"
+_PDF_PATH_PREFIX = "/wp-content/uploads/"
+
+
+class PdfDownloadError(Exception):
+    """PDF could not be attached; reason is safe to show in Discord."""
 
 
 def channel_id() -> int:
@@ -94,6 +107,17 @@ def is_result(post: dict) -> bool:
                 or "result" in str(post.get("slug", "")).lower())
 
 
+def _is_safe_pdf_url(url: str) -> bool:
+    """Only KU exam uploads over https — never arbitrary URLs."""
+    try:
+        parts = urllib.parse.urlparse(url)
+    except ValueError:
+        return False
+    return (parts.scheme == "https" and parts.hostname == _PDF_HOST
+            and parts.path.startswith(_PDF_PATH_PREFIX)
+            and parts.path.lower().endswith(".pdf"))
+
+
 def pdf_links(post: dict) -> list[str]:
     content = (post.get("content") or {}).get("rendered", "")
     links: list[str] = []
@@ -101,12 +125,57 @@ def pdf_links(post: dict) -> list[str]:
         href = html.unescape(href)
         if href.startswith("/"):
             href = "https://exam.ku.edu.np" + href
-        if href.startswith("https://") and href not in links:
+        if _is_safe_pdf_url(href) and href not in links:
             links.append(href)
-    return links[:5]
+    return links[:MAX_PDFS]
 
 
-def format_message(post: dict, pdfs: list[str], latest: bool = False) -> str:
+def _safe_filename(url: str) -> str:
+    name = urllib.parse.unquote(urllib.parse.urlparse(url).path.rsplit("/", 1)[-1])
+    name = re.sub(r"_+", "_", re.sub(r"[^A-Za-z0-9._-]+", "_", name))
+    name = name.replace("_.", ".").strip("._") or "result"
+    if not name.lower().endswith(".pdf"):
+        name += ".pdf"
+    return name[:100]
+
+
+def _download_pdf(url: str) -> tuple[str, bytes]:
+    """Download one validated KU result PDF (sync; run in a thread)."""
+    if not _is_safe_pdf_url(url):
+        raise PdfDownloadError("PDF link not allowed")
+    req = urllib.request.Request(
+        url, headers={"User-Agent": "FootballBot-KU-exam-watcher/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT) as resp:
+            if not _is_safe_pdf_url(resp.geturl()):  # redirect escape
+                raise PdfDownloadError("PDF download failed")
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            if ctype and "pdf" not in ctype and "octet-stream" not in ctype:
+                raise PdfDownloadError("not a PDF file")
+            declared = resp.headers.get("Content-Length")
+            if declared and int(declared) > MAX_PDF_BYTES:
+                raise PdfDownloadError("PDF too large to attach")
+            chunks, total = [], 0
+            while True:
+                chunk = resp.read(256 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_PDF_BYTES:
+                    raise PdfDownloadError("PDF too large to attach")
+                chunks.append(chunk)
+    except PdfDownloadError:
+        raise
+    except Exception as exc:
+        raise PdfDownloadError("PDF download failed") from exc
+    data = b"".join(chunks)
+    if not data.startswith(b"%PDF-"):
+        raise PdfDownloadError("not a PDF file")
+    return _safe_filename(url), data
+
+
+def format_message(post: dict, pdfs: list[str], latest: bool = False,
+                   notes: list[str] | None = None) -> str:
     date = str(post.get("date", ""))[:10]
     label = "Latest KU exam result" if latest else "New KU exam result"
     lines = [f"🎓 **{label}** — {clean_title(post)}"]
@@ -116,6 +185,8 @@ def format_message(post: dict, pdfs: list[str], latest: bool = False) -> str:
         lines.append(f"🔗 Notice: {post['link']}")
     for pdf in pdfs:
         lines.append(f"📄 PDF: {pdf}")
+    for note in notes or []:
+        lines.append(f"⚠️ {note} — use the PDF link above")
     return "\n".join(lines)[:2000]
 
 
@@ -143,7 +214,8 @@ def _save_state(state: dict, path: Path = STATE_PATH) -> None:
             os.unlink(name)
 
 
-async def _post(bot, post: dict, fetch, latest: bool = False) -> None:
+async def _post(bot, post: dict, fetch, latest: bool = False,
+                download=None) -> None:
     cid = channel_id()
     if not cid:
         raise RuntimeError("KU channel is not the test channel")
@@ -158,11 +230,36 @@ async def _post(bot, post: dict, fetch, latest: bool = False) -> None:
     except Exception as exc:  # notice link alone still beats silence
         log.warning("[ku] PDF lookup failed for %s (%s)",
                     post["id"], type(exc).__name__)
-    await channel.send(format_message(post, pdfs, latest=latest))
+    import discord  # lazy: keeps module importable in tests w/o discord.py
+    download = download or (lambda u: asyncio.to_thread(_download_pdf, u))
+    files, notes, total, used_names = [], [], 0, set()
+    for pdf in pdfs:
+        try:
+            filename, data = await download(pdf)
+        except PdfDownloadError as exc:
+            notes.append(str(exc))
+            continue
+        except Exception:
+            notes.append("PDF download failed")
+            continue
+        if len(data) > MAX_PDF_BYTES or total + len(data) > MAX_TOTAL_BYTES:
+            notes.append("PDF too large to attach")
+            continue
+        if filename in used_names:
+            stem, _, ext = filename.rpartition(".")
+            filename = f"{stem}-{len(files) + 1}.{ext}"
+        used_names.add(filename)
+        total += len(data)
+        files.append(discord.File(io.BytesIO(data), filename=filename))
+    text = format_message(post, pdfs, latest=latest, notes=notes)
+    if files:
+        await channel.send(text, files=files)
+    else:
+        await channel.send(text)
 
 
 async def poll_once(bot, fetch=None, state_path: Path = STATE_PATH,
-                    manual: bool = False) -> dict:
+                    manual: bool = False, download=None) -> dict:
     """One check. Automatic: post only new. Manual (/ku-result): post
     new ones, or the latest result labelled latest if none are new."""
     posts = await _fetch_json_retry(LIST_URL, fetch)
@@ -177,7 +274,7 @@ async def poll_once(bot, fetch=None, state_path: Path = STATE_PATH,
             if not channel_id():
                 return {"baselined": len(results), "posted": 0,
                         "refused_channel": True}
-            await _post(bot, results[0], fetch, latest=True)
+            await _post(bot, results[0], fetch, latest=True, download=download)
             return {"baselined": len(results), "posted": 1, "latest": True}
         return {"baselined": len(results), "posted": 0}
     seen = {int(i) for i in state["seen"]}
@@ -187,14 +284,14 @@ async def poll_once(bot, fetch=None, state_path: Path = STATE_PATH,
         if manual and results:
             if not channel_id():
                 return {"baselined": 0, "posted": 0, "refused_channel": True}
-            await _post(bot, results[0], fetch, latest=True)
+            await _post(bot, results[0], fetch, latest=True, download=download)
             return {"baselined": 0, "posted": 1, "latest": True}
         return {"baselined": 0, "posted": 0}
     if not channel_id():
         return {"baselined": 0, "posted": 0, "refused_channel": True}
     posted = 0
     for post in new:
-        await _post(bot, post, fetch)
+        await _post(bot, post, fetch, download=download)
         seen.add(int(post["id"]))
         _save_state({"seen": sorted(seen)}, state_path)  # durable per post
         posted += 1

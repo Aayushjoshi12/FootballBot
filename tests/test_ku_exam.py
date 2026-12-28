@@ -44,27 +44,53 @@ FULL = {**NEW, "content": {"rendered":
         '<a href="/wp-content/uploads/2026/12/Result.pdf">dup</a>'}}
 
 
-class FakeChannel:
+class FakeGuild:
     def __init__(self, owner_id=424242):
+        self.owner_id = owner_id
+        self.id = 999
+        self.channels = []
+
+
+class FakeChannel:
+    def __init__(self, guild, name="test", cid=None, fail_times=0):
         self.sent = []
         self.files = []
         self.kwargs = []
-        self.guild = type("G", (), {"owner_id": owner_id})()
+        self.guild = guild
+        self.name = name
+        self.id = cid
+        self.fail_times = fail_times
+        guild.channels.append(self)
 
     async def send(self, text, files=None, **kwargs):
+        if self.fail_times:
+            self.fail_times -= 1
+            raise RuntimeError("discord send failed")
         self.sent.append(text)
         self.files.append(files or [])
         self.kwargs.append(kwargs)
 
 
 class FakeBot:
-    def __init__(self):
-        self.channel = FakeChannel()
+    def __init__(self, project_fail_times=0, with_project=True):
+        self.guild = FakeGuild()
+        self.channel = FakeChannel(self.guild, "test",
+                                   ku_exam.TEST_CHANNEL_ID)
+        self.project = (FakeChannel(self.guild, "project", 555,
+                                    fail_times=project_fail_times)
+                        if with_project else None)
         self.asked = []
 
     def get_channel(self, cid):
         self.asked.append(cid)
-        return self.channel
+        if cid == ku_exam.TEST_CHANNEL_ID:
+            return self.channel
+        if self.project is not None and cid == self.project.id:
+            return self.project
+        return None
+
+    async def fetch_channel(self, cid):
+        return self.get_channel(cid)
 
 
 def fetch_for(posts):
@@ -86,8 +112,9 @@ def test_baseline_then_new_result_once(tmp_path):
 
     out = asyncio.run(ku_exam.poll_once(
         bot, fetch_for([NEW, NOTICE, OLD]), state))
-    assert out["posted"] == 1
-    assert bot.asked == [ku_exam.TEST_CHANNEL_ID]  # test channel only
+    assert out["posted"] == 1 and out["delivered"] == 2
+    assert set(bot.asked) == {ku_exam.TEST_CHANNEL_ID}
+    assert len(bot.project.sent) == 1  # automatic: project too
     msg = bot.channel.sent[0]
     assert "Result of B.E." in msg and "2026-12-28" in msg
     assert "https://exam.ku.edu.np/?p=11841" in msg
@@ -96,7 +123,7 @@ def test_baseline_then_new_result_once(tmp_path):
     out = asyncio.run(ku_exam.poll_once(
         bot, fetch_for([NEW, NOTICE, OLD]), state))  # restart-safe dedupe
     assert out["posted"] == 0
-    assert len(bot.channel.sent) == 1
+    assert len(bot.channel.sent) == 1 and len(bot.project.sent) == 1
 
 
 def test_non_test_channel_refused(tmp_path, monkeypatch):
@@ -132,13 +159,20 @@ def test_manual_posts_latest_labelled(tmp_path):
                                         manual=True))
     assert out == {"baselined": 0, "posted": 1, "latest": True}
     assert "Latest KU exam result" in bot.channel.sent[0]
+    assert bot.project.sent == []  # manual never posts project
     # automatic right after still posts nothing (no duplicate spam)
     out = asyncio.run(ku_exam.poll_once(bot, fetch_for([OLD]), state))
     assert out["posted"] == 0 and len(bot.channel.sent) == 1
-    # manual with a genuinely new result posts it as New, once
+    assert bot.project.sent == []
+    # manual with a genuinely new result: test only, as New, once
     out = asyncio.run(ku_exam.poll_once(bot, fetch_for([NEW, OLD]), state,
                                         manual=True))
     assert out["posted"] == 1 and "New KU exam result" in bot.channel.sent[1]
+    assert bot.project.sent == []
+    # next automatic poll delivers project only, no test duplicate
+    out = asyncio.run(ku_exam.poll_once(bot, fetch_for([NEW, OLD]), state))
+    assert out["posted"] == 1 and out["delivered"] == 1
+    assert len(bot.channel.sent) == 2 and len(bot.project.sent) == 1
 
 
 PDF_BYTES = b"%PDF-1.4 fake result"
@@ -162,11 +196,16 @@ def test_pdf_attached_auto_and_manual(tmp_path):
     assert bot.channel.files[0][0].filename == "Result.pdf"
     assert bot.channel.files[0][0].fp.read() == PDF_BYTES
     assert "Result.pdf" in bot.channel.sent[0]  # link fallback kept
-    # manual latest also attaches (NEW full content has the PDF)
+    # project automatic post carries its own PDF attachment copy
+    assert len(bot.project.files[0]) == 1
+    assert bot.project.files[0][0].filename == "Result.pdf"
+    assert bot.project.files[0][0].fp.read() == PDF_BYTES
+    # manual latest also attaches, test only (NEW full content has PDF)
     out = asyncio.run(ku_exam.poll_once(
         bot, fetch_for([NEW, OLD]), state, manual=True,
         download=_download_ok(None)))
     assert out["latest"] is True and len(bot.channel.files[1]) == 1
+    assert len(bot.project.sent) == 1
 
 
 def test_pdf_too_large_and_bad_content_fallback(tmp_path):
@@ -253,10 +292,12 @@ def test_concurrent_auto_manual_new_posts_once(tmp_path):
     outs = asyncio.run(run_both())
     assert sum(o["posted"] for o in outs) == 1
     assert len(bot.channel.sent) == 1  # same new result, exactly once
-    # a later separate manual call still posts latest on purpose
+    assert len(bot.project.sent) == 1
+    # a later separate manual call still posts latest on purpose, test only
     out = asyncio.run(ku_exam.poll_once(bot, fetch_for([NEW, OLD]), state,
                                         manual=True))
     assert out["latest"] is True and len(bot.channel.sent) == 2
+    assert len(bot.project.sent) == 1
 
 
 def test_concurrent_manual_manual_posts_once(tmp_path):
@@ -327,6 +368,10 @@ def test_auto_and_manual_mention_owner(tmp_path, monkeypatch):
     am = bot.channel.kwargs[0]["allowed_mentions"]
     assert am.everyone is False and am.roles is False
     assert [u.id for u in am.users] == [424242]
+    # project automatic tags @all/@everyone, nobody else
+    assert bot.project.sent[0].startswith("@everyone")
+    am = bot.project.kwargs[0]["allowed_mentions"]
+    assert am.everyone is True and am.roles is False and am.users is False
     # manual latest: also mentions him, with PDF-capable post
     out = asyncio.run(ku_exam.poll_once(bot, fetch_for([NEW, OLD]), state,
                                         manual=True))
@@ -343,8 +388,63 @@ def test_auto_and_manual_mention_owner(tmp_path, monkeypatch):
                                         manual=True))
     assert out["posted"] == 1
     assert bot2.channel.sent[0].startswith("<@424242>")
+    assert bot2.project.sent == []  # manual: no project, no @everyone
     am = bot2.channel.kwargs[0]["allowed_mentions"]
     assert [u.id for u in am.users] == [424242]
     # env override wins over guild owner
     monkeypatch.setenv("KU_EXAM_NOTIFY_USER_ID", "777")
     assert ku_exam.notify_user_id(bot.channel) == 777
+
+
+def test_project_partial_failure_retries_only_project(tmp_path):
+    state = tmp_path / "state.json"
+    bot = FakeBot(project_fail_times=1)
+    asyncio.run(ku_exam.poll_once(bot, fetch_for([OLD]), state))
+    out = asyncio.run(ku_exam.poll_once(bot, fetch_for([NEW, OLD]), state))
+    assert out["posted"] == 1 and out["failed"] == 1
+    assert len(bot.channel.sent) == 1 and bot.project.sent == []
+    # retry (even if result aged out of the list): project only
+    out = asyncio.run(ku_exam.poll_once(bot, fetch_for([OLD]), state))
+    assert out["posted"] == 1 and out["delivered"] == 1
+    assert len(bot.channel.sent) == 1  # no test duplicate
+    assert len(bot.project.sent) == 1
+    assert bot.project.sent[0].startswith("@everyone")
+    out = asyncio.run(ku_exam.poll_once(bot, fetch_for([NEW, OLD]), state))
+    assert out["posted"] == 0
+    assert len(bot.channel.sent) == 1 and len(bot.project.sent) == 1
+
+
+def test_legacy_state_migration_no_old_project_post(tmp_path):
+    import json
+    state = tmp_path / "state.json"
+    state.write_text(json.dumps({"seen": [OLD["id"]]}))  # pre-project state
+    bot = FakeBot()
+    out = asyncio.run(ku_exam.poll_once(bot, fetch_for([OLD]), state))
+    assert out["posted"] == 0
+    assert bot.channel.sent == [] and bot.project.sent == []  # dont send now
+    out = asyncio.run(ku_exam.poll_once(bot, fetch_for([NEW, OLD]), state))
+    assert out["posted"] == 1
+    assert len(bot.channel.sent) == 1 and len(bot.project.sent) == 1
+    saved = json.loads(state.read_text())
+    assert saved["delivered"]["test"] == [OLD["id"], NEW["id"]]
+    assert saved["delivered"]["project"] == [OLD["id"], NEW["id"]]
+    assert saved["pending"] == {}
+
+
+def test_project_env_override_validated(tmp_path, monkeypatch):
+    state = tmp_path / "state.json"
+    bot = FakeBot()
+    asyncio.run(ku_exam.poll_once(bot, fetch_for([OLD]), state))
+    monkeypatch.setenv("KU_EXAM_PROJECT_CHANNEL_ID", str(bot.project.id))
+    out = asyncio.run(ku_exam.poll_once(bot, fetch_for([NEW, OLD]), state))
+    assert out["posted"] == 1 and len(bot.project.sent) == 1
+    # wrong-name configured channel is refused; test still posts,
+    # project delivery stays pending for retry
+    state2 = tmp_path / "state2.json"
+    bot2 = FakeBot()
+    asyncio.run(ku_exam.poll_once(bot2, fetch_for([OLD]), state2))
+    monkeypatch.setenv("KU_EXAM_PROJECT_CHANNEL_ID",
+                       str(ku_exam.TEST_CHANNEL_ID))
+    out = asyncio.run(ku_exam.poll_once(bot2, fetch_for([NEW, OLD]), state2))
+    assert len(bot2.channel.sent) == 1 and bot2.project.sent == []
+    assert out["failed"] == 1

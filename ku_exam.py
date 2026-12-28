@@ -6,8 +6,11 @@ stale, so we poll the unfiltered latest posts and keep only titles that
 mention a result. A single post's content carries the result PDF links.
 
 Behaviour:
-  - Poll every POLL_SECONDS (2 min), stdlib HTTP in a worker thread,
-    timeout + retry/backoff, never blocks the bot loop.
+  - Poll every POLL_SECONDS (30s) with a lightweight latest-5 request
+    (exam.ku.edu.np has no webhook/push — public WP REST polling is
+    the fastest available signal), stdlib HTTP in a worker thread,
+    timeout + exponential failure backoff (30s doubling to max 5 min),
+    never blocks the bot loop. Manual /ku-result scans latest 20.
   - First run baselines the current result posts silently — old results
     are never spammed. State (seen post ids) is durable in
     ku_exam_state.json next to this file, written atomically, so a
@@ -41,11 +44,14 @@ from pathlib import Path
 log = logging.getLogger("ku_exam")
 
 TEST_CHANNEL_ID = 1572145824530563185  # scoreboard.TEST_CHANNEL_ID
-POLL_SECONDS = 2 * 60
+POLL_SECONDS = 30
+MAX_BACKOFF_SECONDS = 5 * 60
 FETCH_TIMEOUT = 20
 STATE_PATH = Path(__file__).resolve().with_name("ku_exam_state.json")
 LIST_URL = ("https://exam.ku.edu.np/?rest_route=/wp/v2/posts"
-            "&per_page=20&_fields=id,date,modified,slug,link,title,categories")
+            "&per_page=5&_fields=id,date,slug,link,title")
+MANUAL_LIST_URL = ("https://exam.ku.edu.np/?rest_route=/wp/v2/posts"
+                   "&per_page=20&_fields=id,date,slug,link,title")
 POST_URL = ("https://exam.ku.edu.np/?rest_route=/wp/v2/posts/{id}"
             "&_fields=id,date,title,link,content")
 _RESULT_RE = re.compile(r"\bresults?\b", re.I)
@@ -314,7 +320,9 @@ async def _poll_once_locked(bot, fetch=None, state_path: Path = STATE_PATH,
                             coalesce: bool = False) -> dict:
     """One check. Automatic: post only new. Manual (/ku-result): post
     new ones, or the latest result labelled latest if none are new."""
-    posts = await _fetch_json_retry(LIST_URL, fetch)
+    posts = await _fetch_json_retry(
+        MANUAL_LIST_URL if manual else LIST_URL, fetch,
+        attempts=3 if manual else 1)
     results = [p for p in posts if isinstance(p, dict) and p.get("id")
                and is_result(p)]
     state = _load_state(state_path)
@@ -354,6 +362,13 @@ async def _poll_once_locked(bot, fetch=None, state_path: Path = STATE_PATH,
     return {"baselined": 0, "posted": posted}
 
 
+def _backoff_delay(failures: int) -> int:
+    """30s, 60s, 120s, 240s, then capped at 5 min — a KU outage or
+    rate-limit is never hammered at the normal 30s cadence."""
+    return min(MAX_BACKOFF_SECONDS,
+               POLL_SECONDS * (2 ** max(0, failures - 1)))
+
+
 async def poll_loop(bot) -> None:
     log.info("[ku] exam result watcher started (every %ds)", POLL_SECONDS)
     failures = 0
@@ -369,7 +384,7 @@ async def poll_loop(bot) -> None:
             raise
         except Exception as exc:
             failures += 1
-            delay = min(POLL_SECONDS, 60 * (2 ** min(failures, 4)))
+            delay = _backoff_delay(failures)
             log.error("[ku] poll failed (%s); retry in %ds",
                       type(exc).__name__, delay)
             await asyncio.sleep(delay)

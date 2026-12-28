@@ -6,7 +6,7 @@ stale, so we poll the unfiltered latest posts and keep only titles that
 mention a result. A single post's content carries the result PDF links.
 
 Behaviour:
-  - Poll every POLL_SECONDS (15 min), stdlib HTTP in a worker thread,
+  - Poll every POLL_SECONDS (2 min), stdlib HTTP in a worker thread,
     timeout + retry/backoff, never blocks the bot loop.
   - First run baselines the current result posts silently — old results
     are never spammed. State (seen post ids) is durable in
@@ -32,7 +32,7 @@ from pathlib import Path
 log = logging.getLogger("ku_exam")
 
 TEST_CHANNEL_ID = 1572145824530563185  # scoreboard.TEST_CHANNEL_ID
-POLL_SECONDS = 15 * 60
+POLL_SECONDS = 2 * 60
 FETCH_TIMEOUT = 20
 STATE_PATH = Path(__file__).resolve().with_name("ku_exam_state.json")
 LIST_URL = ("https://exam.ku.edu.np/?rest_route=/wp/v2/posts"

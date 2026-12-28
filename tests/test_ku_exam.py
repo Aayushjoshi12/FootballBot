@@ -82,6 +82,7 @@ def test_non_test_channel_refused(tmp_path, monkeypatch):
 
 
 def test_filter_and_format():
+    assert ku_exam.POLL_SECONDS == 120  # automatic check every 2 minutes
     assert ku_exam.is_result(OLD)
     assert not ku_exam.is_result(NOTICE)
     assert ku_exam.clean_title(OLD) == "Result of Undergraduate & BIT"

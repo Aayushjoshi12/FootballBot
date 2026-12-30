@@ -1288,10 +1288,16 @@ _loaded = False
 # When an FC Barcelona match goes live, start a SIMPLE watch for it
 # in #general so goal alerts post there with no one typing /watch.
 # Silent by design: nothing is sent before kickoff or outside the
-# match — no "now watching" notice, no pre-match chatter. The
-# first message is whatever the normal on-change alerts send
-# (kickoff, then goals/cards/half-time/full-time) while the game
-# is live. The 12h reminder in barcelona_reminder.py is untouched.
+# match — no "now watching" notice, no pre-match chatter.
+# GOAL ONLY (user, 30 Dec 2026): a Barcelona watch sends a new
+# message ONLY when a goal is scored — no yellow/red card, no
+# kickoff/half-time/second-half/full-time, no penalty/sub messages.
+# The live panel still edits in place every second (score, cards
+# and clock visible there), and every new message carries the
+# Watch link. After a goal message the panel is re-posted below
+# it (old panel deleted) so the ticking timer is always the
+# latest message, never buried/frozen above newer messages.
+# The 12h reminder in barcelona_reminder.py is untouched.
 # ══════════════════════════════════════════════════════════════════════════
 
 # One auto-watch check per tick is too much (the search also reads
@@ -1386,6 +1392,21 @@ async def maybe_auto_watch_barca(bot: discord.Client | None = None) -> dict | No
                 f"▶ Watch live: **{started['home']} vs "
                 f"{started['away']}**\n{link}")
     return started
+
+
+def _is_barca_watch(watch: dict) -> bool:
+    """Main FC Barcelona watch (never reserve/cyber/women's)."""
+    return barcelona_reminder._is_barcelona(
+        {"home": watch.get("home", ""), "away": watch.get("away", "")})
+
+
+def _with_link(text: str, watch: dict) -> str:
+    """Every NEW message carries the Watch link (user, 30 Dec
+    2026) — goal alerts included, not only the first message."""
+    link = watch.get("link")
+    if link and link not in text:
+        return f"{text}\n▶ Watch live: {link}"
+    return text
 
 
 async def _prefs_for(channel_id: int, game_id: str) -> tuple[set[str] | None, bool, str]:
@@ -2289,6 +2310,79 @@ async def delete_panel_message(bot: discord.Client | None,
         log.warning("[watch] panel delete failed for %s (%s)",
                     game_id, type(exc).__name__)
         return False
+
+
+async def _move_panel_to_bottom(bot, channel_id: int, game_id: str,
+                                watch: dict, detail: dict) -> None:
+    """Re-post the ticking panel BELOW a just-sent new message.
+
+    Discord edits never move a message: a goal alert lands under
+    the panel, so the every-second timer ends up buried above
+    newer messages and looks frozen (user, 30 Dec 2026). Fix:
+    delete the old compact panel and post a fresh one as the
+    latest message; the 1s tick then edits THAT message in
+    place. Only compact watch panels move — a /game detail or
+    analytics reply is the user's message and stays put.
+    Best-effort, never raises; on failure the next tick simply
+    posts/edits a panel as usual."""
+    if watch.get("panel_kind") not in (None, "compact"):
+        return
+    old_id = watch.get("panel_message_id")
+    if not old_id:
+        return  # no panel yet — the tick posts it below anyway
+    watch["panel_message_id"] = None
+    watch["panel_body"] = None
+    watch["panel_base_body"] = None
+    watch["_pending_detail"] = None
+    try:
+        channel = await _get_channel(bot, channel_id)
+        if channel is not None:
+            old = await channel.fetch_message(old_id)
+            await old.delete()
+    except Exception as exc:
+        log.warning("[watch] old panel delete failed for %s (%s)",
+                    game_id, type(exc).__name__)
+    await _refresh_panel(bot, channel_id, game_id, watch, detail)
+
+
+async def _cleanup_barca_messages(bot, channel_id: int, game_id: str,
+                                  watch: dict) -> int:
+    """After a Barcelona match finishes, delete the bot's own
+    messages for it (goal alerts + Watch-link messages), leaving
+    ONLY the live panel with the final score (user, 30 Dec 2026).
+    Scans recent channel history so it also works after a bot
+    restart; only this bot's messages matching this game are
+    deleted, never user messages, never the panel. Best-effort."""
+    channel = await _get_channel(bot, channel_id)
+    if channel is None or bot.user is None:
+        return 0
+    panel_id = watch.get("panel_message_id")
+    home, away = watch.get("home", ""), watch.get("away", "")
+    deleted = 0
+    try:
+        async for message in channel.history(limit=100):
+            if message.author.id != bot.user.id:
+                continue
+            if panel_id and message.id == panel_id:
+                continue
+            content = message.content or ""
+            is_game = f"Game ID: {game_id}" in content
+            is_link = ("Watch live" in content and home in content
+                       and away in content)
+            if not (is_game or is_link):
+                continue
+            try:
+                await message.delete()
+                deleted += 1
+            except Exception:
+                pass
+    except Exception as exc:
+        log.warning("[watch] barca cleanup failed for %s (%s)",
+                    game_id, type(exc).__name__)
+    if deleted:
+        log.info("[watch] barca cleanup deleted %d message(s) for %s",
+                 deleted, game_id)
+    return deleted
 
 
 _FEED_DOWN = object()  # _fetch_live_detail sentinel: the live list itself could not be fetched
@@ -3463,18 +3557,25 @@ async def _on_tick_locked(bot: discord.Client,
                               f" — no longer live\nGame ID: {game_id}"),
                         post_if_missing=False, priority=True)
                     # A view-only /game panel ends silently — its
-                    # panel already says the game is over.
-                    if watch.get("notify", True):
+                    # panel already says the game is over. A
+                    # Barcelona watch is goal-only, so it also
+                    # ends silently (panel shows the final state).
+                    if watch.get("notify", True) \
+                            and not _is_barca_watch(watch):
                         await _send_to_channel(
                             bot, channel_id,
-                            f"🏁 **{watch['home']} vs {watch['away']}** is no longer live — "
-                            f"the watch has ended.")
+                            _with_link(
+                                f"🏁 **{watch['home']} vs {watch['away']}** is no longer live — "
+                                f"the watch has ended.", watch))
                     await history.record_match_result(
                         game_id, watch["home"], watch["away"],
                         watch.get("league", ""), "",
                         (watch.get("snapshot") or {}).get("home_score"),
                         (watch.get("snapshot") or {}).get("away_score"),
                         "ended")
+                    if _is_barca_watch(watch):
+                        await _cleanup_barca_messages(
+                            bot, channel_id, game_id, watch)
                     await remove_watch(channel_id, game_id)
                     log.info("[watch] ended %s vs %s (absent %.0fs)",
                              watch["home"], watch["away"],
@@ -3526,9 +3627,17 @@ async def _on_tick_locked(bot: discord.Client,
             # events (full-time, postponed...) always pass the
             # kind filter — the watch is ending and the user needs
             # to know — but a paused watch stays silent.
+            # Barcelona: GOAL ONLY (user, 30 Dec 2026). Cards,
+            # kickoff, half-time, second half, full-time etc.
+            # never send a new message — they only show on the
+            # ticking panel edited in place. This overrides the
+            # prefs kind list and the terminal always-pass rule.
+            barca_goal_only = _is_barca_watch(watch)
             sendable = []
             for ev in events:
                 if paused:
+                    continue
+                if barca_goal_only and ev["kind"] != "goal":
                     continue
                 if allowed is not None and ev["kind"] not in allowed \
                         and ev["kind"] not in ("ft", "postponed",
@@ -3550,6 +3659,8 @@ async def _on_tick_locked(bot: discord.Client,
                 # The buttons resolve the game from the message, so the
                 # alert carries its id like the detail card does.
                 text += f"\nGame ID: {game_id}"
+                # Link on EVERY new message (user, 30 Dec 2026).
+                text = _with_link(text, watch)
                 if await _send_to_channel(
                         bot, channel_id, text,
                         view=WatchAlertView(
@@ -3561,6 +3672,13 @@ async def _on_tick_locked(bot: discord.Client,
                             game_id, channel_id, ev["kind"], ev["text"], True)
                     log.info("[watch] alert for %s vs %s: %s",
                              watch["home"], watch["away"], sendable[0]["text"][:80])
+                    # The alert just landed BELOW the ticking
+                    # panel; move the panel under it so the
+                    # every-second timer stays the latest
+                    # message instead of looking frozen above.
+                    if barca_goal_only and not paused:
+                        await _move_panel_to_bottom(
+                            bot, channel_id, game_id, watch, detail)
                 else:
                     # Send failed: do not record, do not advance the
                     # snapshot — the next tick retries the same events.
@@ -3592,6 +3710,12 @@ async def _on_tick_locked(bot: discord.Client,
                     watch.get("league", ""), str(detail.get("sport") or ""),
                     snapshot.get("home_score"), snapshot.get("away_score"),
                     "FT" if status == "FT" else status)
+                # Barcelona: delete goal/link messages, leave
+                # only the live panel (final score).
+                if barca_goal_only:
+                    details.pop(key, None)
+                    await _cleanup_barca_messages(
+                        bot, channel_id, game_id, watch)
                 await remove_watch(channel_id, game_id)
                 log.info("[watch] ended %s vs %s (%s)",
                          watch["home"], watch["away"],

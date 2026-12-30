@@ -597,6 +597,7 @@ class FakeMessage:
         self.edit_error = None
         self.deleted = False
         self.bucket = bucket
+        self.author = SimpleNamespace(id=999)
 
     async def edit(self, content=None, allowed_mentions=None, view=None):
         if self.edit_error is not None:
@@ -640,6 +641,10 @@ class FakeChannel:
         self.messages[msg.id] = msg
         return msg
 
+    async def history(self, limit=None):
+        for msg in reversed(list(self.messages.values())):
+            yield msg
+
     async def fetch_message(self, mid):
         msg = self.messages.get(mid)
         if msg is None:
@@ -653,6 +658,7 @@ class FakeChannel:
 class FakeBot:
     def __init__(self, channel):
         self._channel = channel
+        self.user = SimpleNamespace(id=999)
 
     def get_channel(self, cid):
         return self._channel
@@ -2541,6 +2547,47 @@ class TestBarcaAutoWatch(unittest.IsolatedAsyncioTestCase):
         await _drain_panel_workers()
         self.assertEqual(len(wmod._watches), 1)
         self.assertEqual(len(self.channel.sent), 1)
+
+    async def test_barca_goal_only_link_and_panel_moves_below(self):
+        # Goal only (30 Dec 2026): yellow card sends nothing;
+        # a goal sends one message WITH the link, then the
+        # ticking panel is re-posted below it (old panel deleted)
+        # so the timer stays the latest message.
+        await wmod.on_tick(self.bot, self.games1x2)
+        await _drain_panel_workers()
+        self.assertEqual(len(self.channel.sent), 1)  # panel only
+        old_panel = self.channel.sent[0]
+        entry = wmod._watches[(777, "771800001")]
+        entry["link"] = "https://example.test/watch"
+        yellow = json.loads(json.dumps(self.games1x2))
+        yellow[0]["scores"]["tabloStats"]["0"][0]["s1"] = "3"
+        await wmod.on_tick(self.bot, yellow)
+        await _drain_panel_workers()
+        self.assertEqual(len(self.channel.sent), 1)
+        goal = json.loads(json.dumps(yellow))
+        goal[0]["scores"]["scoreOpp1"] = 2
+        await wmod.on_tick(self.bot, goal)
+        await _drain_panel_workers()
+        self.assertEqual(len(self.channel.sent), 3)
+        self.assertIn("GOAL", self.channel.sent[1].content)
+        self.assertIn("https://example.test/watch",
+                      self.channel.sent[1].content)
+        self.assertTrue(old_panel.deleted)
+        self.assertIn("🔴 LIVE", self.channel.sent[2].content)
+        self.assertIn("https://example.test/watch",
+                      self.channel.sent[2].content)
+        self.assertEqual(entry["panel_message_id"],
+                         self.channel.sent[2].id)
+        # Full-time: goal/link messages auto-deleted, only the
+        # live panel (final score) remains, no FT message sent.
+        ft = json.loads(json.dumps(goal))
+        ft[0]["scores"]["statusLineStr"] = "Full time"
+        await wmod.on_tick(self.bot, ft)
+        await _drain_panel_workers()
+        self.assertEqual(len(self.channel.sent), 3)
+        self.assertTrue(self.channel.sent[1].deleted)   # goal
+        self.assertFalse(self.channel.sent[2].deleted)  # panel
+        self.assertNotIn((777, "771800001"), wmod._watches)
 
     async def test_no_start_when_barca_not_live(self):
         self.games1x2 = _load("games1x2.json")

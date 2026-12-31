@@ -1,4 +1,4 @@
-"""KU exam result watcher — posts NEW results to Discord test + project.
+"""KU exam result watcher — posts NEW results to enabled Discord channels.
 
 Source: exam.ku.edu.np is a public WordPress notice board. Its REST API
 works in query form (/?rest_route=/wp/v2/posts); category filters are
@@ -15,13 +15,23 @@ Behaviour:
     are never spammed. State (seen post ids) is durable in
     ku_exam_state.json next to this file, written atomically, so a
     restart does not repost.
-  - A new result is posted once per channel: automatic posts go to
-    BOTH the test channel and the same guild's exact-name "project"
-    channel, with title, date, notice link, actual PDF file(s)
-    attached, and PDF link(s) as fallback. Delivery is tracked
-    per channel (with the pending post stored), so if one channel
-    fails the other still posts and only the failed channel retries
-    next poll — never a duplicate in a channel already sent.
+  - A new result is posted once per enabled channel, with title,
+    date, notice link, actual PDF file(s) attached, and PDF
+    link(s) as fallback. Delivery is tracked per channel (with
+    the pending post stored), so if one channel fails the others
+    still post and only the failed channel retries next poll —
+    never a duplicate in a channel already sent.
+  - Which channels get automatic posts is toggleable per channel
+    with /ku-alerts on|off|status (guild owner / administrator
+    only; see bot.py) and persisted in the same state file, so it
+    survives restart/redeploy. State written before the toggle
+    existed migrates to exactly the old behaviour — test channel
+    + same guild's exact-name "project" channel enabled — and no
+    old result is resent. Enabling a channel baselines every
+    result that already exists for that channel (only future new
+    results post there); disabling stops future posts there;
+    re-enabling baselines again, so results missed while off are
+    never sent late.
   - Manual /ku-result remains test channel ONLY (never project):
     it posts new-to-test results or the latest, mentioning Aayush.
     A result first found manually is delivered to project by the
@@ -39,6 +49,10 @@ Behaviour:
     restricted allowed_mentions, for his phone notification.
     Project automatic post tags @everyone (allowed_mentions
     everyone=True, roles/users off) with the PDF(s) attached.
+    Any other enabled channel also tags @everyone, but only when
+    the bot actually has the Mention Everyone permission in that
+    channel; without it the post carries no mention at all
+    (allowed_mentions all off) rather than a dead @everyone.
 """
 import asyncio
 import html
@@ -57,6 +71,10 @@ log = logging.getLogger("ku_exam")
 
 TEST_CHANNEL_ID = 1572145824530563185  # scoreboard.TEST_CHANNEL_ID
 PROJECT_CHANNEL_NAME = "project"
+# Enabled-channel keys in state: "test" / "project" for the two
+# original channels (project is resolved by exact name, so it has
+# no fixed id to store), str(channel_id) for any other channel.
+DEFAULT_ENABLED = ("test", "project")
 POLL_SECONDS = 30
 MAX_BACKOFF_SECONDS = 5 * 60
 FETCH_TIMEOUT = 20
@@ -234,23 +252,63 @@ def format_message(post: dict, pdfs: list[str], latest: bool = False,
     return "\n".join(lines)[:2000]
 
 
-def _normalise_state(data: dict) -> dict:
-    """State v2: per-channel delivered ids + pending posts.
+def _normalise_enabled(raw) -> list[str]:
+    """Enabled-channel keys. Absent (pre-toggle state) = exactly
+    the old test + project; an explicit empty list = all off."""
+    if raw is None:
+        return list(DEFAULT_ENABLED)
+    if not isinstance(raw, list):
+        raise ValueError("Invalid KU exam state; refusing to discard it")
+    enabled: list[str] = []
+    for item in raw:
+        if item in DEFAULT_ENABLED:
+            key = str(item)
+        else:
+            try:
+                cid = int(item)
+            except (TypeError, ValueError):
+                raise ValueError(
+                    "Invalid KU exam state; refusing to discard it")
+            # The test channel under its numeric id is still "test".
+            key = "test" if cid == TEST_CHANNEL_ID else str(cid)
+        if key not in enabled:
+            enabled.append(key)
+    return enabled
 
-    Legacy state {"seen": [...]} migrates as delivered to BOTH
-    channels, so existing/baselined results never post to project
-    when this version deploys.
+
+def _normalise_state(data: dict) -> dict:
+    """State v3: enabled channels + per-channel delivered + pending.
+
+    Legacy state {"seen": [...]} and v2 state (delivered test /
+    project, no enabled list) migrate as test + project enabled
+    and delivered, so existing/baselined results never repost
+    when this version deploys. "seen" is every result id known
+    so far (delivered anywhere, pending, or spotted while a
+    channel was off) — that is what a newly enabled channel
+    baselines against, so missed results are never sent late.
     """
     seen = [int(i) for i in data.get("seen", [])]
     delivered_raw = data.get("delivered") or {}
     if not isinstance(delivered_raw, dict):
         raise ValueError("Invalid KU exam state; refusing to discard it")
     delivered = {}
-    for name in ("test", "project"):
+    for name in DEFAULT_ENABLED:
         ids = delivered_raw.get(name, seen)  # legacy: both delivered
         if not isinstance(ids, list):
             raise ValueError("Invalid KU exam state; refusing to discard it")
         delivered[name] = sorted({int(i) for i in ids})[-_MAX_SEEN:]
+    for name, ids in delivered_raw.items():
+        if name in DEFAULT_ENABLED:
+            continue
+        if not isinstance(ids, list):
+            raise ValueError("Invalid KU exam state; refusing to discard it")
+        try:
+            cid = int(name)
+        except (TypeError, ValueError):
+            raise ValueError("Invalid KU exam state; refusing to discard it")
+        key = "test" if cid == TEST_CHANNEL_ID else str(cid)
+        delivered[key] = sorted(
+            set(delivered.get(key, [])) | {int(i) for i in ids})[-_MAX_SEEN:]
     pending_raw = data.get("pending") or {}
     if not isinstance(pending_raw, dict):
         raise ValueError("Invalid KU exam state; refusing to discard it")
@@ -258,11 +316,21 @@ def _normalise_state(data: dict) -> dict:
     for key, post in pending_raw.items():
         if isinstance(post, dict) and post.get("id"):
             pending[str(int(post["id"]))] = _pending_post(post)
-    # Fully delivered posts are no longer pending.
-    both = set(delivered["test"]) & set(delivered["project"])
-    pending = {k: v for k, v in pending.items() if int(k) not in both}
-    return {"seen": sorted(both)[-_MAX_SEEN:], "delivered": delivered,
-            "pending": pending}
+    enabled = _normalise_enabled(data.get("enabled_channels"))
+    for key in enabled:
+        delivered.setdefault(key, [])
+    # Fully delivered (to every enabled channel) posts are no
+    # longer pending. With everything off, keep pending: turning
+    # a channel back on baselines it instead of sending it late.
+    if enabled:
+        pending = {k: v for k, v in pending.items()
+                   if any(int(k) not in delivered[key] for key in enabled)}
+    known = set(seen)
+    for ids in delivered.values():
+        known.update(ids)
+    known.update(int(k) for k in pending)
+    return {"seen": sorted(known)[-_MAX_SEEN:], "delivered": delivered,
+            "pending": pending, "enabled_channels": enabled}
 
 
 def _pending_post(post: dict) -> dict:
@@ -270,10 +338,14 @@ def _pending_post(post: dict) -> dict:
             if k in post}
 
 
-def _baseline_state(ids) -> dict:
+def _baseline_state(ids, enabled=None) -> dict:
     ids = sorted({int(i) for i in ids})[-_MAX_SEEN:]
-    return {"seen": ids, "delivered": {"test": ids, "project": list(ids)},
-            "pending": {}}
+    enabled = _normalise_enabled(enabled)
+    delivered = {name: list(ids) for name in DEFAULT_ENABLED}
+    for key in enabled:
+        delivered[key] = list(ids)
+    return {"seen": ids, "delivered": delivered, "pending": {},
+            "enabled_channels": enabled}
 
 
 def _load_state(path: Path = STATE_PATH) -> dict | None:
@@ -365,6 +437,203 @@ async def _resolve_project_channel(bot, test_channel):
     return matches[0]
 
 
+def _get_lock(bot) -> asyncio.Lock:
+    """One lock for poll + toggle, so enabling a channel can never
+    race a poll that is mid-delivery of a new result."""
+    lock = getattr(bot, "_ku_exam_lock", None)
+    if lock is None:
+        lock = asyncio.Lock()
+        bot._ku_exam_lock = lock
+    return lock
+
+
+def can_manage_alerts(interaction) -> bool:
+    """Guild owner or administrator only (DMs: nobody)."""
+    guild = getattr(interaction, "guild", None)
+    user = getattr(interaction, "user", None)
+    if guild is None or user is None:
+        return False
+    if getattr(user, "id", None) is not None \
+            and user.id == getattr(guild, "owner_id", None):
+        return True
+    perms = getattr(user, "guild_permissions", None)
+    return bool(getattr(perms, "administrator", False))
+
+
+async def _channel_key(bot, channel) -> str:
+    """State key for a channel object: test / project / its id.
+
+    The project channel is recognised by configured id, or by
+    exact name "project" in the test channel's guild — the same
+    rule automatic delivery uses — so toggling it off/on never
+    creates a second numeric entry that would double-post.
+    """
+    cid = int(channel.id)
+    if cid == TEST_CHANNEL_ID:
+        return "test"
+    raw = os.getenv("KU_EXAM_PROJECT_CHANNEL_ID", "").strip()
+    if raw:
+        try:
+            if cid == int(raw):
+                return "project"
+        except ValueError:
+            pass
+    if getattr(channel, "name", None) == PROJECT_CHANNEL_NAME:
+        try:
+            test_channel = await _resolve_test_channel(bot)
+        except Exception:
+            test_channel = None
+        if test_channel is not None and _valid_project_channel(
+                channel, test_channel):
+            return "project"
+    return str(cid)
+
+
+def _mention_kind(key: str) -> str:
+    if key == "test":
+        return "owner"
+    if key == "project":
+        return "everyone"
+    return "everyone_if_allowed"
+
+
+def _can_mention_everyone(channel) -> bool:
+    guild = getattr(channel, "guild", None)
+    me = getattr(guild, "me", None)
+    permissions_for = getattr(channel, "permissions_for", None)
+    if me is None or not callable(permissions_for):
+        return False
+    try:
+        return bool(permissions_for(me).mention_everyone)
+    except Exception:
+        return False
+
+
+async def _resolve_enabled_channel(bot, key: str, test_channel):
+    """Channel object for an enabled key (None = retry next poll)."""
+    if key == "test":
+        return test_channel
+    if key == "project":
+        return await _resolve_project_channel(bot, test_channel)
+    cid = int(key)
+    channel = bot.get_channel(cid)
+    if channel is None:
+        try:
+            channel = await bot.fetch_channel(cid)
+        except Exception as exc:
+            log.error("[ku] enabled channel %s fetch failed (%s); "
+                      "delivery will retry", cid, type(exc).__name__)
+            return None
+    if not callable(getattr(channel, "send", None)):
+        log.error("[ku] enabled channel %s cannot receive messages; "
+                  "delivery will retry", cid)
+        return None
+    return channel
+
+
+async def set_alerts_enabled(bot, channel, enabled: bool, fetch=None,
+                             state_path: Path = STATE_PATH) -> dict:
+    """Turn automatic KU result posts on/off for one channel.
+
+    Persisted in the state file under the poll lock. Turning a
+    channel on baselines every result that already exists for
+    that channel — known ids plus a fresh latest-results fetch,
+    so even a result that appeared while the bot was down is
+    not sent there; only future new results post. If that fetch
+    fails, nothing is changed (raise) rather than risk posting
+    an old result to the newly enabled channel. Turning off
+    needs no fetch and stops future posts; turning back on
+    baselines again, so missed results are never sent late.
+    """
+    if not callable(getattr(channel, "send", None)):
+        raise ValueError("That channel cannot receive messages.")
+    async with _get_lock(bot):
+        key = await _channel_key(bot, channel)
+        state = _load_state(state_path)
+        if state is None:
+            # No state yet: baseline first (like first poll), so
+            # toggling before the first poll cannot spam old
+            # results to the default channels either.
+            posts = await _fetch_json_retry(MANUAL_LIST_URL, fetch)
+            ids = [p["id"] for p in posts if isinstance(p, dict)
+                   and p.get("id") and is_result(p)]
+            keys = list(DEFAULT_ENABLED)
+            if enabled and key not in keys:
+                keys.append(key)
+            if not enabled and key in keys:
+                keys.remove(key)
+            state = _baseline_state(ids, enabled=keys)
+            _save_state(state, state_path)
+            return {"key": key, "channel_id": int(channel.id),
+                    "enabled": enabled, "changed": True,
+                    "enabled_channels": list(state["enabled_channels"])}
+        keys = list(state["enabled_channels"])
+        if enabled == (key in keys):
+            return {"key": key, "channel_id": int(channel.id),
+                    "enabled": enabled, "changed": False,
+                    "enabled_channels": keys}
+        if enabled:
+            posts = await _fetch_json_retry(MANUAL_LIST_URL, fetch)
+            existing = {int(i) for i in state["seen"]}
+            existing.update(int(k) for k in state["pending"])
+            for post in posts:
+                if isinstance(post, dict) and post.get("id") \
+                        and is_result(post):
+                    existing.add(int(post["id"]))
+            state["seen"] = sorted(existing)[-_MAX_SEEN:]
+            state["delivered"][key] = sorted(existing)[-_MAX_SEEN:]
+            keys.append(key)
+        else:
+            keys.remove(key)
+        state["enabled_channels"] = keys
+        _save_state(state, state_path)
+        log.info("[ku] alerts %s for channel %s (%s); enabled: %s",
+                 "on" if enabled else "off", channel.id, key, keys)
+        return {"key": key, "channel_id": int(channel.id),
+                "enabled": enabled, "changed": True,
+                "enabled_channels": list(keys)}
+
+
+async def alert_status(bot, channel=None,
+                       state_path: Path = STATE_PATH) -> dict:
+    """Enabled channels (pre-toggle / no state = test + project),
+    plus whether `channel` (if given) is one of them."""
+    async with _get_lock(bot):
+        state = _load_state(state_path)
+        keys = (list(DEFAULT_ENABLED) if state is None
+                else list(state["enabled_channels"]))
+        channel_enabled = None
+        if channel is not None:
+            channel_enabled = await _channel_key(bot, channel) in keys
+    return {"enabled_channels": keys,
+            "channel_enabled": channel_enabled}
+
+
+async def project_channel_id(bot):
+    """Resolved project channel id for status display (or None)."""
+    try:
+        test_channel = await _resolve_test_channel(bot)
+        project = await _resolve_project_channel(bot, test_channel)
+    except Exception:
+        return None
+    return int(project.id) if project is not None else None
+
+
+def describe_enabled(keys, project_channel_id=None) -> list[str]:
+    """Human labels for /ku-alerts status."""
+    labels = []
+    for key in keys:
+        if key == "test":
+            labels.append(f"<#{TEST_CHANNEL_ID}> (test)")
+        elif key == "project":
+            labels.append(f"<#{project_channel_id}> (project)"
+                          if project_channel_id else "#project (project)")
+        else:
+            labels.append(f"<#{key}>")
+    return labels
+
+
+
 async def _prepare_post(post: dict, fetch, download=None) -> dict:
     """Fetch PDF links + download files once, sendable to 2 channels."""
     pdfs: list[str] = []
@@ -401,16 +670,23 @@ async def _prepare_post(post: dict, fetch, download=None) -> dict:
 
 async def _send_prepared(channel, prepared: dict, latest: bool = False,
                          mention: str | None = None) -> None:
-    """mention: "owner" (test, Aayush only) | "everyone" (project)."""
+    """mention: "owner" (test, Aayush only) | "everyone" (project)
+    | "everyone_if_allowed" (other channels: @everyone only when
+    the bot has Mention Everyone there, else no mention)."""
     import discord  # lazy: keeps module importable in tests w/o discord.py
     text = format_message(prepared["post"], prepared["pdfs"],
                           latest=latest, notes=prepared["notes"])
     kwargs = {}
     kind = "latest" if latest else "new"
-    if mention == "everyone":
+    if mention == "everyone" or (
+            mention == "everyone_if_allowed"
+            and _can_mention_everyone(channel)):
         text = f"@everyone 🔔 {kind} KU result!\n" + text
         kwargs["allowed_mentions"] = discord.AllowedMentions(
             everyone=True, roles=False, users=False)
+    elif mention == "everyone_if_allowed":
+        kwargs["allowed_mentions"] = discord.AllowedMentions(
+            everyone=False, roles=False, users=False)
     elif mention == "owner":
         uid = notify_user_id(channel)
         if uid:
@@ -441,10 +717,7 @@ async def poll_once(bot, fetch=None, state_path: Path = STATE_PATH,
     manual) calls coalesce: the waiter never re-posts a result the
     in-flight call just posted. A later, separate manual call still
     posts the latest to test again on purpose."""
-    lock = getattr(bot, "_ku_exam_lock", None)
-    if lock is None:
-        lock = asyncio.Lock()
-        bot._ku_exam_lock = lock
+    lock = _get_lock(bot)
     coalesce = lock.locked()
     async with lock:
         return await _poll_once_locked(
@@ -455,8 +728,9 @@ async def poll_once(bot, fetch=None, state_path: Path = STATE_PATH,
 async def _poll_once_locked(bot, fetch=None, state_path: Path = STATE_PATH,
                             manual: bool = False, download=None,
                             coalesce: bool = False) -> dict:
-    """Automatic: new results to test + project (per-channel dedupe).
-    Manual (/ku-result): test only — new-to-test, or latest labelled."""
+    """Automatic: new results to every enabled channel (per-channel
+    dedupe). Manual (/ku-result): test only, even if test alerts
+    are off — new-to-test, or latest labelled."""
     posts = await _fetch_json_retry(
         MANUAL_LIST_URL if manual else LIST_URL, fetch,
         attempts=3 if manual else 1)
@@ -478,11 +752,21 @@ async def _poll_once_locked(bot, fetch=None, state_path: Path = STATE_PATH,
 
     delivered = {name: set(ids) for name, ids in state["delivered"].items()}
     pending = dict(state["pending"])
+    enabled = list(state["enabled_channels"])
+    for key in enabled:
+        delivered.setdefault(key, set())
+    delivered.setdefault("test", set())
+    # Every result spotted is "known", even while a channel is
+    # off — re-enabling baselines against known, so a result
+    # missed while off is never sent late.
+    known = set(state["seen"])
+    known.update(int(p["id"]) for p in results)
 
     def persist():
-        _save_state({"seen": sorted(delivered["test"] & delivered["project"]),
+        _save_state({"seen": sorted(known),
                      "delivered": {k: sorted(v) for k, v in delivered.items()},
-                     "pending": pending}, state_path)
+                     "pending": pending,
+                     "enabled_channels": enabled}, state_path)
 
     # Candidates: pending retries (even if aged out of latest list)
     # plus listed results not yet delivered where they need to go.
@@ -496,11 +780,12 @@ async def _poll_once_locked(bot, fetch=None, state_path: Path = STATE_PATH,
                 if int(p["id"]) not in delivered["test"]]
     else:
         todo = [p for p in candidates.values()
-                if int(p["id"]) not in delivered["test"]
-                or int(p["id"]) not in delivered["project"]]
+                if any(int(p["id"]) not in delivered[key]
+                       for key in enabled)]
     todo.sort(key=lambda p: int(p["id"]))
 
     if not todo:
+        persist()  # record known ids spotted while channels were off
         if manual and results and coalesce:
             return {"baselined": 0, "posted": 0, "coalesced": True}
         if manual and results:
@@ -513,29 +798,46 @@ async def _poll_once_locked(bot, fetch=None, state_path: Path = STATE_PATH,
     if not channel_id():
         return {"baselined": 0, "posted": 0, "refused_channel": True}
 
-    test_channel = await _resolve_test_channel(bot)
-    project_channel = None
-    if not manual and any(int(p["id"]) not in delivered["project"]
-                          for p in todo):
-        project_channel = await _resolve_project_channel(bot, test_channel)
+    # Resolve each needed channel once. Test is only resolved
+    # when manual, test delivery, or project validation needs it.
+    needed = ({"test"} if manual else
+              {key for key in enabled
+               if any(int(p["id"]) not in delivered[key] for p in todo)})
+    test_channel = None
+    if needed & {"test", "project"}:
+        test_channel = await _resolve_test_channel(bot)
+    channels = {}
+    for key in needed:
+        channels[key] = await _resolve_enabled_channel(
+            bot, key, test_channel)
 
     posted = delivered_count = failed = 0
     for post in todo:
         pid = int(post["id"])
-        targets = []
-        if pid not in delivered["test"]:
-            targets.append(("test", test_channel, "owner"))
-        if not manual and pid not in delivered["project"]:
-            targets.append(("project", project_channel, "everyone"))
-        if not targets:
+        keys = (["test"] if manual else
+                [key for key in enabled if pid not in delivered[key]])
+        if not keys:
             continue
         prepared = await _prepare_post(post, fetch, download=download)
         successes = 0
-        for name, channel, mention in targets:
+        sent_channel_ids = set()
+        for name in keys:
+            channel = channels.get(name)
+            # Same physical channel under two keys (e.g. project
+            # also enabled by id): one post, both marked delivered.
+            if channel is not None and channel.id in sent_channel_ids:
+                delivered[name].add(pid)
+                successes += 1
+                delivered_count += 1
+                if enabled and all(pid in delivered[k] for k in enabled):
+                    pending.pop(str(pid), None)
+                persist()
+                continue
             try:
                 if channel is None:
                     raise RuntimeError(f"{name} channel unavailable")
-                await _send_prepared(channel, prepared, mention=mention)
+                await _send_prepared(channel, prepared,
+                                     mention=_mention_kind(name))
             except Exception as exc:
                 failed += 1
                 pending[str(pid)] = _pending_post(post)
@@ -546,10 +848,11 @@ async def _poll_once_locked(bot, fetch=None, state_path: Path = STATE_PATH,
                 if manual:
                     raise
                 continue
+            sent_channel_ids.add(channel.id)
             delivered[name].add(pid)
             successes += 1
             delivered_count += 1
-            if pid in delivered["test"] and pid in delivered["project"]:
+            if enabled and all(pid in delivered[k] for k in enabled):
                 pending.pop(str(pid), None)
             else:
                 pending[str(pid)] = _pending_post(post)
@@ -560,7 +863,6 @@ async def _poll_once_locked(bot, fetch=None, state_path: Path = STATE_PATH,
     out = {"baselined": 0, "posted": posted,
            "delivered": delivered_count, "failed": failed}
     return out
-
 
 def _backoff_delay(failures: int) -> int:
     """30s, 60s, 120s, 240s, then capped at 5 min — a KU outage or

@@ -308,6 +308,11 @@ async def cmd_help(interaction: discord.Interaction):
         "`/notifications` — manage alerts for watched games\n"
         "`/history` — past matches and alerts that were sent"
     ), inline=False)
+    embed.add_field(name="🎓 KU exam results", value=(
+        "`/ku-result` — check KU exam results now (test channel only)\n"
+        "`/ku-alerts on|off|status` — turn automatic KU result posts "
+        "on/off for a channel (server owner/admin)"
+    ), inline=False)
     embed.add_field(name="💬 Ask", value=(
         "`/ask` — plain words: follow a game, list live games, Barcelona's next match\n"
         "`/nextbarca` — Barcelona's next match and reminder time"
@@ -578,6 +583,78 @@ async def ku_result_cmd(interaction: discord.Interaction):
             else f"Posted {result.get('posted', 0)} new result(s) above."
             if result.get("posted") else "No result found yet.")
     await interaction.followup.send(note, ephemeral=True)
+
+
+@bot.tree.command(name="ku-alerts",
+                  description="KU exam result alerts per channel: on/off/status (owner/admin)")
+@app_commands.describe(
+    action="on = new KU results post in the channel, off = stop, status = list enabled channels",
+    channel="Channel to change (default: this channel)")
+@app_commands.choices(action=[
+    app_commands.Choice(name="on — post new KU results here", value="on"),
+    app_commands.Choice(name="off — stop KU result posts here", value="off"),
+    app_commands.Choice(name="status — list enabled channels", value="status"),
+])
+async def ku_alerts_cmd(
+        interaction: discord.Interaction, action: str,
+        channel: discord.TextChannel | discord.VoiceChannel
+        | discord.StageChannel | discord.Thread | None = None):
+    # Guild owner / administrator only; denial is ephemeral so
+    # nobody else sees the attempt.
+    if not ku_exam.can_manage_alerts(interaction):
+        await interaction.response.send_message(
+            "Only the server owner or an administrator can change "
+            "KU result alerts.", ephemeral=True)
+        return
+    target = channel or interaction.channel
+    if target is None or not callable(getattr(target, "send", None)):
+        await interaction.response.send_message(
+            "Pick a channel the bot can post in.", ephemeral=True)
+        return
+    # Enabling fetches the current KU results to baseline them,
+    # which can outlast Discord's 3-second reply window.
+    await interaction.response.defer(ephemeral=True)
+    try:
+        if action == "status":
+            status = await ku_exam.alert_status(bot, channel=target)
+            labels = ku_exam.describe_enabled(
+                status["enabled_channels"],
+                project_channel_id=await ku_exam.project_channel_id(bot))
+            state = "ON" if status["channel_enabled"] else "OFF"
+            listing = "\n".join(f"• {label}" for label in labels) \
+                or "• (none — alerts are off everywhere)"
+            await interaction.followup.send(
+                f"🎓 KU result alerts are **{state}** in "
+                f"<#{target.id}>.\nEnabled channels:\n{listing}",
+                ephemeral=True)
+            return
+        result = await ku_exam.set_alerts_enabled(
+            bot, target, enabled=(action == "on"))
+    except Exception as exc:
+        log.warning("[ku] /ku-alerts %s failed (%s)",
+                    action, type(exc).__name__)
+        await interaction.followup.send(
+            "Could not change KU result alerts right now (KU site "
+            "unreachable?) — nothing was changed. Try again shortly.",
+            ephemeral=True)
+        return
+    labels = ku_exam.describe_enabled(
+        result["enabled_channels"],
+        project_channel_id=await ku_exam.project_channel_id(bot))
+    listing = ", ".join(labels) or "none"
+    if action == "on":
+        note = ("already on" if not result["changed"] else
+                "on — only new results from now will post there, "
+                "old results will not be sent")
+        await interaction.followup.send(
+            f"✅ KU result alerts {note}: <#{target.id}>\n"
+            f"Enabled channels: {listing}", ephemeral=True)
+    else:
+        note = "already off" if not result["changed"] else "off"
+        await interaction.followup.send(
+            f"🔕 KU result alerts {note}: <#{target.id}> — no new "
+            f"results will post there.\nEnabled channels: {listing}",
+            ephemeral=True)
 
 
 @bot.tree.command(name="scoreboard", description="Live scoreboard in the test channel (NPL + top games)")

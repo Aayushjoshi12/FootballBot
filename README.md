@@ -27,6 +27,13 @@ cards and other big moments, and answers plain-word questions like
   FC Barcelona match, and live alerts during Barça games.
 - **Watch list** — `/watching` shows everything being watched, with a
   ❌ Remove button for each game.
+- **KU exam results** — new results from exam.ku.edu.np post
+  automatically (checked every 30 seconds, PDF attached) to the
+  channels enabled with `/ku-alerts`. By default that is the test
+  channel (mentions the server owner) and the `project` channel
+  (`@everyone`); other channels tag `@everyone` only if the bot has
+  the Mention Everyone permission there. Turning a channel on never
+  sends old results there — only future new ones.
 
 ## Commands
 
@@ -45,6 +52,8 @@ cards and other big moments, and answers plain-word questions like
 | `/nextbarca` | Barcelona's next match and reminder time |
 | `/health` | Check the bot, the data feeds, and the reminders |
 | `/help` | Show all commands |
+| `/ku-result` | Check KU exam results now (test channel only) |
+| `/ku-alerts on/off/status [channel]` | Turn automatic KU result posts on/off for a channel, or list enabled channels (server owner/admin only; default channel is the current one) |
 | `/maintenance` | Silence or resume the bot (server owner only) |
 | `/shutdown` | Stop the bot (server owner only) |
 

@@ -39,6 +39,12 @@ NOTICE = {"id": 11840, "date": "2026-12-28T10:00:00",
 NEW = {"id": 11841, "date": "2026-12-28T11:00:00",
        "slug": "result-of-b-e", "link": "https://exam.ku.edu.np/?p=11841",
        "title": {"rendered": "Result of B.E. End Semester"}}
+NEW2 = {"id": 11850, "date": "2026-12-29T11:00:00",
+        "slug": "result-of-bba", "link": "https://exam.ku.edu.np/?p=11850",
+        "title": {"rendered": "Result of BBA"}}
+NEW3 = {"id": 11860, "date": "2026-12-30T11:00:00",
+        "slug": "result-of-bsc", "link": "https://exam.ku.edu.np/?p=11860",
+        "title": {"rendered": "Result of B.Sc."}}
 FULL = {**NEW, "content": {"rendered":
         '<a href="https://exam.ku.edu.np/wp-content/uploads/2026/12/Result.pdf">x</a>'
         '<a href="/wp-content/uploads/2026/12/Result.pdf">dup</a>'}}
@@ -49,10 +55,12 @@ class FakeGuild:
         self.owner_id = owner_id
         self.id = 999
         self.channels = []
+        self.me = object()  # bot member, for permissions_for
 
 
 class FakeChannel:
-    def __init__(self, guild, name="test", cid=None, fail_times=0):
+    def __init__(self, guild, name="test", cid=None, fail_times=0,
+                 mention_everyone=False):
         self.sent = []
         self.files = []
         self.kwargs = []
@@ -60,7 +68,13 @@ class FakeChannel:
         self.name = name
         self.id = cid
         self.fail_times = fail_times
+        self.mention_everyone = mention_everyone
         guild.channels.append(self)
+
+    def permissions_for(self, member):
+        import types
+        return types.SimpleNamespace(
+            mention_everyone=self.mention_everyone)
 
     async def send(self, text, files=None, **kwargs):
         if self.fail_times:
@@ -83,10 +97,9 @@ class FakeBot:
 
     def get_channel(self, cid):
         self.asked.append(cid)
-        if cid == ku_exam.TEST_CHANNEL_ID:
-            return self.channel
-        if self.project is not None and cid == self.project.id:
-            return self.project
+        for channel in self.guild.channels:
+            if channel.id == cid:
+                return channel
         return None
 
     async def fetch_channel(self, cid):
@@ -98,7 +111,9 @@ def fetch_for(posts):
         if "posts/11841" in url:
             return FULL
         if "posts/" in url:
-            return {**OLD, "content": {"rendered": ""}}
+            pid = int(url.rsplit("posts/", 1)[1].split("&")[0])
+            post = next((p for p in posts if p["id"] == pid), OLD)
+            return {**post, "content": {"rendered": ""}}
         return posts
     return fetch
 
@@ -448,3 +463,221 @@ def test_project_env_override_validated(tmp_path, monkeypatch):
     out = asyncio.run(ku_exam.poll_once(bot2, fetch_for([NEW, OLD]), state2))
     assert len(bot2.channel.sent) == 1 and bot2.project.sent == []
     assert out["failed"] == 1
+
+
+# ── /ku-alerts per-channel toggle ─────────────────────────────────────
+
+def _extra(bot, cid=777, **kwargs):
+    return FakeChannel(bot.guild, "results", cid, **kwargs)
+
+
+def test_toggle_default_migration_preserves_test_project(tmp_path):
+    import json
+    # Legacy pre-project state and v2 pre-toggle state both
+    # migrate to exactly test + project enabled, no old resend.
+    for i, saved in enumerate((
+            {"seen": [OLD["id"]]},
+            {"seen": [OLD["id"]],
+             "delivered": {"test": [OLD["id"]],
+                           "project": [OLD["id"]]},
+             "pending": {}})):
+        state = tmp_path / f"state{i}.json"
+        state.write_text(json.dumps(saved))
+        bot = FakeBot()
+        status = asyncio.run(ku_exam.alert_status(bot, state_path=state))
+        assert status["enabled_channels"] == ["test", "project"]
+        out = asyncio.run(ku_exam.poll_once(bot, fetch_for([OLD]), state))
+        assert out["posted"] == 0
+        assert bot.channel.sent == [] and bot.project.sent == []
+        assert json.loads(state.read_text())["enabled_channels"] == \
+            ["test", "project"]
+    # No state file at all also defaults to test + project.
+    bot = FakeBot()
+    status = asyncio.run(ku_exam.alert_status(
+        bot, channel=bot.project, state_path=tmp_path / "none.json"))
+    assert status["enabled_channels"] == ["test", "project"]
+    assert status["channel_enabled"] is True
+
+
+def test_enable_new_channel_baselines_then_future_only(tmp_path):
+    import json
+    state = tmp_path / "state.json"
+    bot = FakeBot()
+    extra = _extra(bot, mention_everyone=True)
+    asyncio.run(ku_exam.poll_once(bot, fetch_for([OLD]), state))
+    result = asyncio.run(ku_exam.set_alerts_enabled(
+        bot, extra, True, fetch=fetch_for([OLD]), state_path=state))
+    assert result["changed"] is True
+    assert result["enabled_channels"] == ["test", "project", "777"]
+    # Persisted in the existing state file (survives restart).
+    assert json.loads(state.read_text())["enabled_channels"] == \
+        ["test", "project", "777"]
+    # Existing result never posts to the newly enabled channel.
+    out = asyncio.run(ku_exam.poll_once(bot, fetch_for([OLD]), state))
+    assert out["posted"] == 0 and extra.sent == []
+    # Future new result posts once to all three; extra tags
+    # @everyone because the bot has that permission there.
+    out = asyncio.run(ku_exam.poll_once(bot, fetch_for([NEW, OLD]), state))
+    assert out["posted"] == 1 and out["delivered"] == 3
+    assert len(extra.sent) == 1 and extra.sent[0].startswith("@everyone")
+    am = extra.kwargs[0]["allowed_mentions"]
+    assert am.everyone is True and am.roles is False and am.users is False
+    out = asyncio.run(ku_exam.poll_once(bot, fetch_for([NEW, OLD]), state))
+    assert out["posted"] == 0 and len(extra.sent) == 1  # no duplicate
+    # Off: future results skip it, others still post.
+    asyncio.run(ku_exam.set_alerts_enabled(
+        bot, extra, False, state_path=state))
+    out = asyncio.run(ku_exam.poll_once(
+        bot, fetch_for([NEW2, NEW, OLD]), state))
+    assert out["delivered"] == 2 and len(extra.sent) == 1
+    # Back on: the missed NEW2 is baselined, never sent late.
+    asyncio.run(ku_exam.set_alerts_enabled(
+        bot, extra, True, fetch=fetch_for([NEW2, NEW, OLD]),
+        state_path=state))
+    out = asyncio.run(ku_exam.poll_once(
+        bot, fetch_for([NEW2, NEW, OLD]), state))
+    assert out["posted"] == 0 and len(extra.sent) == 1
+    # Next genuinely new result posts there again.
+    out = asyncio.run(ku_exam.poll_once(
+        bot, fetch_for([NEW3, NEW2, NEW, OLD]), state))
+    assert out["delivered"] == 3 and len(extra.sent) == 2
+
+
+def test_enable_baselines_result_bot_has_not_polled_yet(tmp_path):
+    state = tmp_path / "state.json"
+    bot = FakeBot()
+    extra = _extra(bot)
+    asyncio.run(ku_exam.poll_once(bot, fetch_for([OLD]), state))
+    # NEW already exists on the site but no poll has seen it;
+    # enabling fetches + baselines it for the new channel only.
+    asyncio.run(ku_exam.set_alerts_enabled(
+        bot, extra, True, fetch=fetch_for([NEW, OLD]), state_path=state))
+    out = asyncio.run(ku_exam.poll_once(bot, fetch_for([NEW, OLD]), state))
+    assert out["delivered"] == 2  # test + project only
+    assert len(bot.channel.sent) == 1 and len(bot.project.sent) == 1
+    assert extra.sent == []
+
+
+def test_other_channel_no_mention_without_permission(tmp_path):
+    state = tmp_path / "state.json"
+    bot = FakeBot()
+    extra = _extra(bot, mention_everyone=False)
+    asyncio.run(ku_exam.poll_once(bot, fetch_for([OLD]), state))
+    asyncio.run(ku_exam.set_alerts_enabled(
+        bot, extra, True, fetch=fetch_for([OLD]), state_path=state))
+    asyncio.run(ku_exam.poll_once(bot, fetch_for([NEW, OLD]), state))
+    assert len(extra.sent) == 1
+    assert not extra.sent[0].startswith("@everyone")
+    am = extra.kwargs[0]["allowed_mentions"]
+    assert am.everyone is False and am.roles is False and am.users is False
+
+
+def test_disable_defaults_manual_unchanged_and_all_off(tmp_path):
+    import json
+    state = tmp_path / "state.json"
+    bot = FakeBot()
+    extra = _extra(bot)
+    asyncio.run(ku_exam.poll_once(bot, fetch_for([OLD]), state))
+    for channel in (bot.channel, bot.project):
+        asyncio.run(ku_exam.set_alerts_enabled(
+            bot, channel, False, state_path=state))
+    asyncio.run(ku_exam.set_alerts_enabled(
+        bot, extra, True, fetch=fetch_for([OLD]), state_path=state))
+    out = asyncio.run(ku_exam.poll_once(bot, fetch_for([NEW, OLD]), state))
+    assert out["delivered"] == 1 and len(extra.sent) == 1
+    assert bot.channel.sent == [] and bot.project.sent == []
+    # /ku-result manual is unchanged: test only, even with test off.
+    out = asyncio.run(ku_exam.poll_once(
+        bot, fetch_for([NEW, OLD]), state, manual=True))
+    assert out["posted"] == 1 and len(bot.channel.sent) == 1
+    assert bot.project.sent == [] and len(extra.sent) == 1
+    # All off: nothing posts, but the result is recorded known.
+    asyncio.run(ku_exam.set_alerts_enabled(
+        bot, extra, False, state_path=state))
+    status = asyncio.run(ku_exam.alert_status(bot, state_path=state))
+    assert status["enabled_channels"] == []
+    out = asyncio.run(ku_exam.poll_once(
+        bot, fetch_for([NEW2, NEW, OLD]), state))
+    assert out["posted"] == 0 and extra.sent == extra.sent[:1]
+    assert NEW2["id"] in json.loads(state.read_text())["seen"]
+
+
+def test_project_toggle_canonical_no_numeric_duplicate(tmp_path):
+    state = tmp_path / "state.json"
+    bot = FakeBot()
+    asyncio.run(ku_exam.poll_once(bot, fetch_for([OLD]), state))
+    result = asyncio.run(ku_exam.set_alerts_enabled(
+        bot, bot.project, False, state_path=state))
+    assert result["key"] == "project"
+    assert result["enabled_channels"] == ["test"]
+    result = asyncio.run(ku_exam.set_alerts_enabled(
+        bot, bot.project, True, fetch=fetch_for([OLD]), state_path=state))
+    assert result["enabled_channels"] == ["test", "project"]
+    out = asyncio.run(ku_exam.poll_once(bot, fetch_for([NEW, OLD]), state))
+    assert out["delivered"] == 2 and len(bot.project.sent) == 1
+    # Status labels resolve test/project/other to channel mentions.
+    assert ku_exam.describe_enabled(
+        ["test", "project", "777"], project_channel_id=555) == [
+        f"<#{ku_exam.TEST_CHANNEL_ID}> (test)", "<#555> (project)",
+        "<#777>"]
+
+
+def test_enable_fetch_failure_changes_nothing(tmp_path):
+    import json
+    state = tmp_path / "state.json"
+    bot = FakeBot()
+    extra = _extra(bot)
+    asyncio.run(ku_exam.poll_once(bot, fetch_for([OLD]), state))
+
+    async def broken(url):
+        raise RuntimeError("ku down")
+
+    try:
+        asyncio.run(ku_exam.set_alerts_enabled(
+            bot, extra, True, fetch=broken, state_path=state))
+        raise AssertionError("enable succeeded without baseline fetch")
+    except RuntimeError:
+        pass
+    assert json.loads(state.read_text())["enabled_channels"] == \
+        ["test", "project"]
+
+
+def test_extra_channel_partial_failure_retries_only_it(tmp_path):
+    state = tmp_path / "state.json"
+    bot = FakeBot()
+    extra = _extra(bot, fail_times=1)
+    asyncio.run(ku_exam.poll_once(bot, fetch_for([OLD]), state))
+    asyncio.run(ku_exam.set_alerts_enabled(
+        bot, extra, True, fetch=fetch_for([OLD]), state_path=state))
+    out = asyncio.run(ku_exam.poll_once(bot, fetch_for([NEW, OLD]), state))
+    assert out["delivered"] == 2 and out["failed"] == 1
+    assert extra.sent == []
+    # Retry from pending even after it ages out of the list.
+    out = asyncio.run(ku_exam.poll_once(bot, fetch_for([OLD]), state))
+    assert out["delivered"] == 1 and len(extra.sent) == 1
+    assert len(bot.channel.sent) == 1 and len(bot.project.sent) == 1
+
+
+def test_can_manage_alerts_owner_admin_only():
+    import types
+    guild = types.SimpleNamespace(owner_id=111)
+    def interaction(uid, admin=False, guild=guild):
+        return types.SimpleNamespace(
+            guild=guild,
+            user=types.SimpleNamespace(
+                id=uid,
+                guild_permissions=types.SimpleNamespace(
+                    administrator=admin)))
+    assert ku_exam.can_manage_alerts(interaction(111)) is True   # owner
+    assert ku_exam.can_manage_alerts(interaction(222, True)) is True
+    assert ku_exam.can_manage_alerts(interaction(222)) is False
+    assert ku_exam.can_manage_alerts(
+        interaction(111, guild=None)) is False  # DM
+
+
+def test_ku_alerts_command_registered_once_owner_admin():
+    src = (Path(__file__).resolve().parents[1] / "bot.py").read_text()
+    assert src.count('name="ku-alerts"') == 1
+    assert src.count('name="ku-result"') == 1
+    assert "ku_exam.can_manage_alerts(interaction)" in src
+    assert "Only the server owner or an administrator" in src

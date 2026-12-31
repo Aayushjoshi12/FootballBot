@@ -53,6 +53,25 @@ Behaviour:
     the bot actually has the Mention Everyone permission in that
     channel; without it the post carries no mention at all
     (allowed_mentions all off) rather than a dead @everyone.
+  - Private KU channel (/ku-setup, owner/admin): creates/reuses a
+    "KU Result" role (no permissions) and a private text channel
+    "ku" (or "ku-results" if a non-text "Ku" channel already
+    exists), denies that role view on every other channel, and
+    creates/reuses a permanent invite to the KU channel. Discord
+    cannot join someone to a channel only — the invite joins the
+    server, then on_member_join detects that invite's use count
+    rising, assigns the role (so only the KU channel is visible),
+    and posts one welcome. Existing members without the role are
+    unaffected; owner/admins always bypass channel overwrites.
+    Alerts are turned ON for the KU channel (baselined, future
+    results only) and mention the KU role there. Setup ids/invite
+    persist in this same state file ("ku_private") and survive
+    every poll/toggle save. Needs the privileged Server Members
+    intent plus Manage Roles/Channels/Guild, Create Instant
+    Invite and Manage Messages (pin) — see README.
+  - /ku-check (KU + test channels, ephemeral) looks a symbol/
+    registration/name up via the minter KU result API; queries
+    are never logged or stored, and are rate-limited per user.
 """
 import asyncio
 import html
@@ -62,6 +81,7 @@ import logging
 import os
 import re
 import tempfile
+import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -94,6 +114,25 @@ MAX_TOTAL_BYTES = 25 * 1024 * 1024    # total attachments per message
 MAX_PDFS = 5
 _PDF_HOST = "exam.ku.edu.np"
 _PDF_PATH_PREFIX = "/wp-content/uploads/"
+
+# ── Private KU channel ────────────────────────────────────────────────────
+KU_ROLE_NAME = "KU Result"
+KU_CHANNEL_NAME = "ku"
+KU_CHANNEL_FALLBACK_NAME = "ku-results"
+KU_CHANNEL_TOPIC = ("KU exam result alerts — new results post here "
+                    "automatically. Use /ku-check with your symbol "
+                    "number or registration number.")
+INSTRUCTIONS_MARKER = "🎓 **KU result alerts — how this channel works**"
+# Bot permissions the private-channel system needs (guild-level).
+KU_REQUIRED_PERMISSIONS = (
+    "manage_roles", "manage_channels", "manage_guild",
+    "create_instant_invite", "manage_messages",
+    "view_channel", "send_messages", "read_message_history",
+)
+KU_CHECK_API_URL = "https://minter.balenshah.tech/api/ku-result"
+KU_CHECK_TIMEOUT = 60
+KU_CHECK_RATE_LIMIT = 5        # checks …
+KU_CHECK_RATE_WINDOW = 60      # … per this many seconds, per user
 
 
 class PdfDownloadError(Exception):
@@ -276,8 +315,39 @@ def _normalise_enabled(raw) -> list[str]:
     return enabled
 
 
+def _normalise_ku_private(raw) -> dict:
+    """Private-KU setup ids/invite, kept verbatim through every
+    state save (poll, toggle, setup) so a restart/redeploy never
+    loses the role/channel/invite. Unknown keys are dropped;
+    ids must be ints, the rest short strings."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError("Invalid KU exam state; refusing to discard it")
+    out = {}
+    for key in ("guild_id", "role_id", "channel_id",
+                "instructions_message_id"):
+        if raw.get(key) is not None:
+            try:
+                out[key] = int(raw[key])
+            except (TypeError, ValueError):
+                raise ValueError(
+                    "Invalid KU exam state; refusing to discard it")
+    for key in ("channel_name", "invite_code", "invite_url"):
+        if raw.get(key):
+            out[key] = str(raw[key])[:300]
+    return out
+
+
 def _normalise_state(data: dict) -> dict:
-    """State v3: enabled channels + per-channel delivered + pending.
+    """State v4: enabled channels + per-channel delivered + pending
+    + ku_private setup + baselined flag.
+
+    "baselined" is False only for a state file created by
+    /ku-setup before the first poll/toggle baseline: the next
+    poll baselines silently (preserving ku_private and the
+    enabled list) instead of posting old results. Any state
+    that already has a "seen" list is baselined.
 
     Legacy state {"seen": [...]} and v2 state (delivered test /
     project, no enabled list) migrate as test + project enabled
@@ -329,8 +399,13 @@ def _normalise_state(data: dict) -> dict:
     for ids in delivered.values():
         known.update(ids)
     known.update(int(k) for k in pending)
+    baselined = data.get("baselined")
+    if baselined is None:  # legacy/v2/v3 state always had seen
+        baselined = isinstance(data.get("seen"), list)
     return {"seen": sorted(known)[-_MAX_SEEN:], "delivered": delivered,
-            "pending": pending, "enabled_channels": enabled}
+            "pending": pending, "enabled_channels": enabled,
+            "ku_private": _normalise_ku_private(data.get("ku_private")),
+            "baselined": bool(baselined)}
 
 
 def _pending_post(post: dict) -> dict:
@@ -338,14 +413,16 @@ def _pending_post(post: dict) -> dict:
             if k in post}
 
 
-def _baseline_state(ids, enabled=None) -> dict:
+def _baseline_state(ids, enabled=None, ku_private=None) -> dict:
     ids = sorted({int(i) for i in ids})[-_MAX_SEEN:]
     enabled = _normalise_enabled(enabled)
     delivered = {name: list(ids) for name in DEFAULT_ENABLED}
     for key in enabled:
         delivered[key] = list(ids)
     return {"seen": ids, "delivered": delivered, "pending": {},
-            "enabled_channels": enabled}
+            "enabled_channels": enabled,
+            "ku_private": _normalise_ku_private(ku_private),
+            "baselined": True}
 
 
 def _load_state(path: Path = STATE_PATH) -> dict | None:
@@ -353,7 +430,9 @@ def _load_state(path: Path = STATE_PATH) -> dict | None:
         data = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return None
-    if not isinstance(data, dict) or not isinstance(data.get("seen"), list):
+    if not isinstance(data, dict) or not (
+            isinstance(data.get("seen"), list)
+            or isinstance(data.get("ku_private"), dict)):
         raise ValueError("Invalid KU exam state; refusing to discard it")
     return _normalise_state(data)
 
@@ -550,19 +629,23 @@ async def set_alerts_enabled(bot, channel, enabled: bool, fetch=None,
     async with _get_lock(bot):
         key = await _channel_key(bot, channel)
         state = _load_state(state_path)
-        if state is None:
-            # No state yet: baseline first (like first poll), so
-            # toggling before the first poll cannot spam old
-            # results to the default channels either.
+        if state is None or not state.get("baselined"):
+            # No state yet (or /ku-setup ran before the first
+            # poll): baseline first, so toggling before the
+            # first poll cannot spam old results to the default
+            # channels either. ku_private setup is preserved.
             posts = await _fetch_json_retry(MANUAL_LIST_URL, fetch)
             ids = [p["id"] for p in posts if isinstance(p, dict)
                    and p.get("id") and is_result(p)]
-            keys = list(DEFAULT_ENABLED)
+            keys = list(state["enabled_channels"]) if state \
+                else list(DEFAULT_ENABLED)
             if enabled and key not in keys:
                 keys.append(key)
             if not enabled and key in keys:
                 keys.remove(key)
-            state = _baseline_state(ids, enabled=keys)
+            state = _baseline_state(
+                ids, enabled=keys,
+                ku_private=state.get("ku_private") if state else None)
             _save_state(state, state_path)
             return {"key": key, "channel_id": int(channel.id),
                     "enabled": enabled, "changed": True,
@@ -669,10 +752,13 @@ async def _prepare_post(post: dict, fetch, download=None) -> dict:
 
 
 async def _send_prepared(channel, prepared: dict, latest: bool = False,
-                         mention: str | None = None) -> None:
+                         mention: str | None = None,
+                         mention_role_id: int | None = None) -> None:
     """mention: "owner" (test, Aayush only) | "everyone" (project)
     | "everyone_if_allowed" (other channels: @everyone only when
-    the bot has Mention Everyone there, else no mention)."""
+    the bot has Mention Everyone there, else no mention)
+    | "role" (private KU channel: mention only the KU Result
+    role, so students get notified and nobody else does)."""
     import discord  # lazy: keeps module importable in tests w/o discord.py
     text = format_message(prepared["post"], prepared["pdfs"],
                           latest=latest, notes=prepared["notes"])
@@ -694,6 +780,15 @@ async def _send_prepared(channel, prepared: dict, latest: bool = False,
             kwargs["allowed_mentions"] = discord.AllowedMentions(
                 everyone=False, roles=False,
                 users=[discord.Object(id=uid)])
+    elif mention == "role":
+        if mention_role_id:
+            text = f"<@&{mention_role_id}> 🔔 {kind} KU result!\n" + text
+            kwargs["allowed_mentions"] = discord.AllowedMentions(
+                everyone=False, users=False,
+                roles=[discord.Object(id=int(mention_role_id))])
+        else:  # role id lost: post with no mention, never @everyone
+            kwargs["allowed_mentions"] = discord.AllowedMentions(
+                everyone=False, roles=False, users=False)
     files = [discord.File(io.BytesIO(data), filename=filename)
              for filename, data in prepared["files_data"]]
     if files:
@@ -737,8 +832,14 @@ async def _poll_once_locked(bot, fetch=None, state_path: Path = STATE_PATH,
     results = [p for p in posts if isinstance(p, dict) and p.get("id")
                and is_result(p)]
     state = _load_state(state_path)
-    if state is None:  # first run: baseline silently, never spam old
-        _save_state(_baseline_state(p["id"] for p in results), state_path)
+    if state is None or not state.get("baselined"):
+        # First run (or /ku-setup before the first poll): baseline
+        # silently, never spam old; keep setup + enabled channels.
+        _save_state(_baseline_state(
+            (p["id"] for p in results),
+            enabled=state["enabled_channels"] if state else None,
+            ku_private=state.get("ku_private") if state else None),
+            state_path)
         log.info("[ku] baselined %d existing result(s); watching for new",
                  len(results))
         if manual and results and not coalesce:
@@ -762,11 +863,15 @@ async def _poll_once_locked(bot, fetch=None, state_path: Path = STATE_PATH,
     known = set(state["seen"])
     known.update(int(p["id"]) for p in results)
 
+    ku_private = state.get("ku_private") or {}
+
     def persist():
         _save_state({"seen": sorted(known),
                      "delivered": {k: sorted(v) for k, v in delivered.items()},
                      "pending": pending,
-                     "enabled_channels": enabled}, state_path)
+                     "enabled_channels": enabled,
+                     "ku_private": ku_private,
+                     "baselined": True}, state_path)
 
     # Candidates: pending retries (even if aged out of latest list)
     # plus listed results not yet delivered where they need to go.
@@ -836,8 +941,15 @@ async def _poll_once_locked(bot, fetch=None, state_path: Path = STATE_PATH,
             try:
                 if channel is None:
                     raise RuntimeError(f"{name} channel unavailable")
-                await _send_prepared(channel, prepared,
-                                     mention=_mention_kind(name))
+                if ku_private.get("channel_id") \
+                        and name == str(ku_private["channel_id"]):
+                    # Private KU channel: ping the KU role only.
+                    await _send_prepared(
+                        channel, prepared, mention="role",
+                        mention_role_id=ku_private.get("role_id"))
+                else:
+                    await _send_prepared(channel, prepared,
+                                         mention=_mention_kind(name))
             except Exception as exc:
                 failed += 1
                 pending[str(pid)] = _pending_post(post)
@@ -899,3 +1011,881 @@ def ensure_running(bot) -> None:
     if task is None or task.done():
         bot.ku_exam_task = asyncio.create_task(
             poll_loop(bot), name="ku-exam-results")
+
+
+# ── Private KU channel: setup, invite, instructions ───────────────────────
+# Discord reality: an invite joins the *server*, never a channel
+# alone. So the KU invite is tracked, and a member who joins
+# through it gets the "KU Result" role, which is denied view on
+# every channel except the private KU channel. Members without
+# the role (everyone already in the server) are untouched, and
+# the guild owner / administrators bypass overwrites as usual.
+
+class KuSetupError(Exception):
+    """Setup failed; message is safe to show the owner/admin."""
+
+
+def instructions_text() -> str:
+    return (
+        f"{INSTRUCTIONS_MARKER}\n"
+        "Welcome! This is the private KU exam-result channel — "
+        "alerts are **already ON** for you.\n"
+        "• The bot checks exam.ku.edu.np **every 30 seconds**. "
+        "When a new result is published it posts here **once**, "
+        "with the official PDF attached, and mentions the "
+        "KU Result role so you get a notification.\n"
+        "• Check your own result any time: `/ku-check` with your "
+        "**symbol number** (examination roll no., e.g. `12649`) "
+        "or **registration number** (e.g. `041103-25`). The reply "
+        "is private — only you see it. Name search only works "
+        "where KU prints names (some master-level lists); "
+        "undergraduate PDFs list roll numbers, not names.\n"
+        "• \"Not found\" does **not** mean failed — verify in the "
+        "official PDF page the reply links to.\n"
+        "• `/ku-alerts status` shows which channels alerts post "
+        "to (only the server owner/admin can turn them on/off).\n"
+        "• Too many notifications? Long-press / right-click this "
+        "channel → **Mute Channel**. That only affects you. "
+        "You can leave the server any time.\n"
+        "• You joined through the KU link, so this is the only "
+        "channel you can see. That is on purpose."
+    )
+
+
+def welcome_text(member) -> str:
+    return (
+        f"🎓 Welcome <@{member.id}>! KU result alerts are **ON** "
+        "for you in this channel — new results post here "
+        "automatically (checked every 30 seconds, PDF attached).\n"
+        "Check your result privately with `/ku-check` + your "
+        "symbol number or registration number. "
+        "Full instructions are in the pinned message above. "
+        "To stop notifications for yourself, mute this channel "
+        "(long-press / right-click → Mute Channel)."
+    )
+
+
+def _channel_type_name(channel) -> str:
+    ctype = getattr(channel, "type", "")
+    return str(getattr(ctype, "name", ctype)).lower()
+
+
+def _is_text_channel(channel) -> bool:
+    return channel is not None and _channel_type_name(channel) in (
+        "text", "news") and callable(getattr(channel, "send", None))
+
+
+def missing_permissions(guild) -> list[str]:
+    """Guild-level bot permissions still needed for KU setup."""
+    me = getattr(guild, "me", None)
+    perms = getattr(me, "guild_permissions", None)
+    if perms is None:
+        return list(KU_REQUIRED_PERMISSIONS)
+    if getattr(perms, "administrator", False):
+        return []
+    return [name for name in KU_REQUIRED_PERMISSIONS
+            if not getattr(perms, name, False)]
+
+
+def _overwrite(**kwargs):
+    import discord  # lazy, like _send_prepared
+    return discord.PermissionOverwrite(**kwargs)
+
+
+def _existing_overwrite(channel, target):
+    for obj, overwrite in (getattr(channel, "overwrites", None)
+                           or {}).items():
+        if getattr(obj, "id", None) == getattr(target, "id", None) \
+                and type(obj).__name__ == type(target).__name__:
+            return overwrite
+    return None
+
+
+async def _ensure_overwrite(channel, target, reason, **desired) -> bool:
+    """Set a channel overwrite only if it does not already match
+    (keeps setup/join re-runs from burning Discord API calls)."""
+    existing = _existing_overwrite(channel, target)
+    if existing is not None and all(
+            getattr(existing, name, None) is value
+            for name, value in desired.items()):
+        return False
+    await channel.set_permissions(
+        target, overwrite=_overwrite(**desired), reason=reason)
+    return True
+
+
+async def _ensure_ku_channel_overwrites(guild, role, channel) -> None:
+    reason = "KU private channel setup"
+    await _ensure_overwrite(channel, guild.default_role, reason,
+                            view_channel=False)
+    await _ensure_overwrite(
+        channel, role, reason, view_channel=True, send_messages=True,
+        read_message_history=True, use_application_commands=True)
+    me = getattr(guild, "me", None)
+    if me is not None:
+        await _ensure_overwrite(
+            channel, me, reason, view_channel=True, send_messages=True,
+            read_message_history=True, manage_messages=True,
+            create_instant_invite=True)
+
+
+async def apply_channel_restrictions(guild, role, ku_channel) -> dict:
+    """Deny the KU role view on every channel except the KU one.
+
+    This is what makes invite joiners see only the KU channel.
+    Existing members without the role keep seeing everything.
+    Already-denied channels are skipped; failures are reported,
+    not hidden."""
+    changed, failed = 0, []
+    for channel in list(getattr(guild, "channels", None) or []):
+        if getattr(channel, "id", None) == getattr(ku_channel, "id", None):
+            continue
+        try:
+            if await _ensure_overwrite(
+                    channel, role, "KU private channel setup",
+                    view_channel=False):
+                changed += 1
+        except Exception as exc:
+            failed.append(str(getattr(channel, "name", channel.id)))
+            log.error("[ku] could not restrict channel %s (%s)",
+                      getattr(channel, "id", "?"), type(exc).__name__)
+    return {"changed": changed, "failed": failed}
+
+
+def parse_invite_code(value: str) -> str | None:
+    value = (value or "").strip()
+    match = re.search(r"(?:discord\.gg/|discord(?:app)?\.com/invite/)"
+                      r"([A-Za-z0-9-]+)", value)
+    if match:
+        return match.group(1)
+    if re.fullmatch(r"[A-Za-z0-9-]{2,32}", value):
+        return value
+    return None
+
+
+def invite_url_for(code: str) -> str:
+    return f"https://discord.gg/{code}"
+
+
+def load_ku_private(state_path: Path = STATE_PATH) -> dict:
+    try:
+        state = _load_state(state_path)
+    except Exception:
+        log.error("[ku] could not read state for KU setup")
+        return {}
+    return dict(state.get("ku_private") or {}) if state else {}
+
+
+async def _store_ku_private(bot, updates: dict,
+                            state_path: Path = STATE_PATH) -> dict:
+    """Merge setup ids into ku_exam_state.json under the poll
+    lock, preserving seen/delivered/enabled exactly. A state
+    file created here (setup before first poll) is marked
+    un-baselined so the first poll baselines instead of
+    posting old results. If the KU channel was recreated, the
+    dead old channel id leaves the enabled list."""
+    async with _get_lock(bot):
+        state = _load_state(state_path)
+        if state is None:
+            state = {"seen": [], "delivered": {}, "pending": {},
+                     "enabled_channels": list(DEFAULT_ENABLED),
+                     "ku_private": {}, "baselined": False}
+        merged = {**(state.get("ku_private") or {}), **updates}
+        old_channel = (state.get("ku_private") or {}).get("channel_id")
+        if old_channel and merged.get("channel_id") \
+                and int(old_channel) != int(merged["channel_id"]):
+            state["enabled_channels"] = [
+                key for key in state["enabled_channels"]
+                if key != str(old_channel)]
+        state["ku_private"] = _normalise_ku_private(merged)
+        _save_state(state, state_path)
+        return dict(state["ku_private"])
+
+
+async def _ensure_invite(guild, channel, stored: dict):
+    """Permanent invite to the KU channel: reuse the stored one
+    while it is still valid, create exactly one otherwise.
+    KU_DISCORD_INVITE_URL overrides the reported/tracked invite
+    (e.g. a vanity/custom link the owner made by hand)."""
+    env_url = os.getenv("KU_DISCORD_INVITE_URL", "").strip()
+    if env_url:
+        code = parse_invite_code(env_url)
+        warning = None if code else (
+            "KU_DISCORD_INVITE_URL is set but no invite code could "
+            "be read from it, so joins through it cannot be "
+            "detected automatically.")
+        return env_url, code, False, warning
+    stored_code = stored.get("invite_code")
+    if stored_code:
+        try:
+            invites = await guild.invites()
+        except Exception as exc:
+            log.warning("[ku] could not list invites (%s); reusing "
+                        "stored invite", type(exc).__name__)
+            return (stored.get("invite_url") or invite_url_for(stored_code),
+                    stored_code, False,
+                    "Could not verify the stored invite (bot may "
+                    "need Manage Server); reusing it as-is.")
+        for invite in invites or []:
+            if getattr(invite, "code", None) != stored_code:
+                continue
+            invite_channel = getattr(invite, "channel", None)
+            invite_channel_id = getattr(
+                invite, "channel_id", getattr(invite_channel, "id", None))
+            if invite_channel_id == channel.id \
+                    and getattr(invite, "max_age", 0) in (0, None) \
+                    and not getattr(invite, "revoked", False):
+                return (getattr(invite, "url", None)
+                        or invite_url_for(stored_code),
+                        stored_code, False, None)
+            break  # stored invite exists but is wrong/expired
+    invite = await channel.create_invite(
+        max_age=0, max_uses=0, unique=True,
+        reason="KU result alerts invite (permanent)")
+    code = getattr(invite, "code", None) or parse_invite_code(
+        getattr(invite, "url", ""))
+    return (getattr(invite, "url", None) or invite_url_for(code),
+            code, True, None)
+
+
+async def ensure_instructions(bot, channel, stored_message_id=None):
+    """One pinned instructions message, never duplicates:
+    reuse the stored message, else a pinned marker message,
+    else send + pin a new one."""
+    import discord
+    text = instructions_text()
+    bot_id = getattr(getattr(bot, "user", None), "id", None)
+
+    async def adopt(message, pinned):
+        if getattr(message, "content", "") != text:
+            await message.edit(content=text)
+        warning = None
+        if not pinned:
+            try:
+                await message.pin(reason="KU result instructions")
+            except Exception as exc:
+                warning = ("Instructions message exists but could "
+                           "not be pinned (bot needs Manage "
+                           f"Messages): {type(exc).__name__}")
+        return int(message.id), False, warning
+
+    if stored_message_id:
+        try:
+            message = await channel.fetch_message(int(stored_message_id))
+        except Exception:
+            message = None
+        if message is not None and INSTRUCTIONS_MARKER in (
+                getattr(message, "content", "") or ""):
+            return await adopt(message, bool(
+                getattr(message, "pinned", False)))
+    try:
+        pins = await channel.pins()
+    except Exception:
+        pins = []
+    for message in pins or []:
+        if INSTRUCTIONS_MARKER not in (getattr(message, "content", "")
+                                       or ""):
+            continue
+        author_id = getattr(getattr(message, "author", None), "id", None)
+        if bot_id is not None and author_id != bot_id:
+            continue
+        return await adopt(message, True)
+    message = await channel.send(
+        text, allowed_mentions=discord.AllowedMentions(
+            everyone=False, roles=False, users=False))
+    warning = None
+    try:
+        await message.pin(reason="KU result instructions")
+    except Exception as exc:
+        warning = ("Instructions posted but could not be pinned "
+                   "(bot needs Manage Messages): "
+                   f"{type(exc).__name__}")
+    return int(message.id), True, warning
+
+
+async def setup_ku_private(bot, guild, fetch=None,
+                           state_path: Path = STATE_PATH) -> dict:
+    """Create/reuse role + private channel + permanent invite,
+    restrict the role everywhere else, turn alerts ON for the
+    KU channel (baselined), pin instructions, cache invites.
+    Safe to re-run: everything existing is reused."""
+    if guild is None:
+        raise KuSetupError("Run /ku-setup inside the server.")
+    warnings: list[str] = []
+    missing = missing_permissions(guild)
+    if missing:
+        warnings.append("Bot is missing permission(s): "
+                        + ", ".join(missing)
+                        + ". Setup was still attempted.")
+    stored = load_ku_private(state_path)
+    if stored.get("guild_id") and int(stored["guild_id"]) != int(guild.id):
+        warnings.append("Previous KU setup was for a different "
+                        "server; it has been replaced.")
+        stored = {}
+
+    # Role (no permissions of its own; mentionable so result
+    # posts can ping exactly the KU students).
+    role = None
+    if stored.get("role_id") and callable(getattr(guild, "get_role", None)):
+        role = guild.get_role(int(stored["role_id"]))
+    if role is None:
+        role = next((r for r in (getattr(guild, "roles", None) or [])
+                     if getattr(r, "name", None) == KU_ROLE_NAME), None)
+    role_created = False
+    if role is None:
+        import discord
+        try:
+            role = await guild.create_role(
+                name=KU_ROLE_NAME, permissions=discord.Permissions.none(),
+                mentionable=True, hoist=False,
+                reason="KU result alerts (private channel access)")
+        except Exception as exc:
+            raise KuSetupError(
+                "Could not create the 'KU Result' role — the bot "
+                "needs Manage Roles, with its own role above the "
+                f"new role. ({type(exc).__name__})") from exc
+        role_created = True
+    elif getattr(getattr(role, "permissions", None), "value", 0):
+        warnings.append("Existing 'KU Result' role has permissions "
+                        "of its own; they were left unchanged — "
+                        "check them in Server Settings → Roles.")
+    me = getattr(guild, "me", None)
+    top = getattr(getattr(me, "top_role", None), "position", None)
+    if top is not None and getattr(role, "position", 0) >= top:
+        warnings.append("The bot's highest role is not above "
+                        "'KU Result', so it cannot assign that role "
+                        "to new members. Move the bot's role up in "
+                        "Server Settings → Roles.")
+
+    # Channel: text "ku", unless a non-text "Ku" (voice) already
+    # exists — then "ku-results" so the two are not confused.
+    channel = None
+    if stored.get("channel_id") \
+            and callable(getattr(guild, "get_channel", None)):
+        candidate = guild.get_channel(int(stored["channel_id"]))
+        if _is_text_channel(candidate):
+            channel = candidate
+    channels = list(getattr(guild, "channels", None) or [])
+    if channel is None:
+        channel = next((c for c in channels
+                        if _is_text_channel(c)
+                        and getattr(c, "name", None) == KU_CHANNEL_NAME),
+                       None)
+    channel_created = False
+    if channel is not None and not stored.get("channel_id"):
+        warnings.append(f"Existing #{channel.name} channel was "
+                        "adopted and made private to the KU "
+                        "Result role.")
+    if channel is None:
+        name = KU_CHANNEL_NAME
+        if any(getattr(c, "name", "").lower() == KU_CHANNEL_NAME
+               and not _is_text_channel(c) for c in channels):
+            name = KU_CHANNEL_FALLBACK_NAME
+            channel = next((c for c in channels
+                            if _is_text_channel(c)
+                            and getattr(c, "name", None) == name), None)
+        if channel is None:
+            overwrites = {
+                guild.default_role: _overwrite(view_channel=False),
+                role: _overwrite(view_channel=True, send_messages=True,
+                                 read_message_history=True,
+                                 use_application_commands=True),
+            }
+            if me is not None:
+                overwrites[me] = _overwrite(
+                    view_channel=True, send_messages=True,
+                    read_message_history=True, manage_messages=True,
+                    create_instant_invite=True)
+            try:
+                channel = await guild.create_text_channel(
+                    name, overwrites=overwrites, topic=KU_CHANNEL_TOPIC,
+                    reason="KU result alerts (private channel)")
+            except Exception as exc:
+                raise KuSetupError(
+                    f"Could not create the #{name} channel — the "
+                    "bot needs Manage Channels. "
+                    f"({type(exc).__name__})") from exc
+            channel_created = True
+    try:
+        await _ensure_ku_channel_overwrites(guild, role, channel)
+    except Exception as exc:
+        warnings.append("Could not set all KU channel permissions "
+                        f"({type(exc).__name__}); check the channel "
+                        "is private to the KU Result role.")
+    restricted = await apply_channel_restrictions(guild, role, channel)
+    if restricted["failed"]:
+        warnings.append("Could not hide these channels from the "
+                        "KU Result role: "
+                        + ", ".join(restricted["failed"]))
+
+    try:
+        invite_url, invite_code, invite_created, warning = \
+            await _ensure_invite(guild, channel, stored)
+    except Exception as exc:
+        raise KuSetupError(
+            "Role/channel are ready but the permanent invite "
+            "could not be created — the bot needs Create Instant "
+            f"Invite. ({type(exc).__name__})") from exc
+    if warning:
+        warnings.append(warning)
+
+    await _store_ku_private(bot, {
+        "guild_id": int(guild.id), "role_id": int(role.id),
+        "channel_id": int(channel.id),
+        "channel_name": str(channel.name),
+        "invite_code": invite_code, "invite_url": invite_url,
+    }, state_path)
+
+    # Alerts ON for the KU channel, baselined (future only).
+    alerts_on = True
+    try:
+        await set_alerts_enabled(bot, channel, True, fetch=fetch,
+                                 state_path=state_path)
+    except Exception as exc:
+        # KU site unreachable: still enable, baselined against
+        # everything already known, rather than leaving the new
+        # channel with alerts off.
+        log.warning("[ku] setup baseline fetch failed (%s); "
+                    "enabling against known results",
+                    type(exc).__name__)
+        async with _get_lock(bot):
+            state = _load_state(state_path)
+            key = str(channel.id)
+            if key not in state["enabled_channels"]:
+                state["enabled_channels"].append(key)
+            known = set(state["seen"])
+            known.update(int(k) for k in state["pending"])
+            state["delivered"][key] = sorted(known)[-_MAX_SEEN:]
+            _save_state(state, state_path)
+        warnings.append("KU site was unreachable while turning "
+                        "alerts on; alerts are ON and baselined "
+                        "against already-known results.")
+
+    instructions_id, instructions_created = None, False
+    try:
+        instructions_id, instructions_created, warning = \
+            await ensure_instructions(
+                bot, channel, stored.get("instructions_message_id"))
+        if warning:
+            warnings.append(warning)
+        await _store_ku_private(
+            bot, {"instructions_message_id": instructions_id},
+            state_path)
+    except Exception as exc:
+        warnings.append("Could not post the pinned instructions "
+                        f"({type(exc).__name__}).")
+
+    await refresh_invite_cache(bot, guild)
+    log.info("[ku] private KU channel ready: #%s role=%s invite=%s",
+             channel.name, role.id, invite_code)
+    return {
+        "guild_id": int(guild.id), "role_id": int(role.id),
+        "role_created": role_created,
+        "channel_id": int(channel.id),
+        "channel_name": str(channel.name),
+        "channel_created": channel_created,
+        "invite_url": invite_url, "invite_code": invite_code,
+        "invite_created": invite_created,
+        "alerts_on": alerts_on,
+        "instructions_message_id": instructions_id,
+        "instructions_created": instructions_created,
+        "restricted_changed": restricted["changed"],
+        "missing_permissions": missing, "warnings": warnings,
+    }
+
+
+def ku_private_status(state_path: Path = STATE_PATH) -> dict:
+    """Setup state for /ku-invite and /ku-alerts status."""
+    try:
+        state = _load_state(state_path)
+    except Exception:
+        state = None
+    stored = dict(state.get("ku_private") or {}) if state else {}
+    enabled = list(state["enabled_channels"]) if state else []
+    env_url = os.getenv("KU_DISCORD_INVITE_URL", "").strip()
+    if env_url:
+        stored["invite_url"] = env_url
+        stored["invite_code"] = parse_invite_code(env_url) \
+            or stored.get("invite_code")
+    return {
+        **stored,
+        "configured": bool(stored.get("channel_id")
+                           and stored.get("role_id")),
+        "alerts_on": bool(stored.get("channel_id"))
+        and str(stored["channel_id"]) in enabled,
+        "enabled_channels": enabled,
+    }
+
+
+def is_ku_channel(channel_id, state_path: Path = STATE_PATH) -> bool:
+    stored = load_ku_private(state_path)
+    return bool(stored.get("channel_id")) \
+        and int(channel_id) == int(stored["channel_id"])
+
+
+def ku_check_allowed(channel_id, state_path: Path = STATE_PATH) -> bool:
+    """ /ku-check works in the private KU channel and test only."""
+    return int(channel_id) == TEST_CHANNEL_ID \
+        or is_ku_channel(channel_id, state_path)
+
+
+# ── Private KU channel: invite tracking + member join ─────────────────────
+
+def _invite_uses_map(bot) -> dict:
+    uses = getattr(bot, "_ku_invite_uses", None)
+    if uses is None:
+        uses = {}
+        bot._ku_invite_uses = uses
+    return uses
+
+
+async def refresh_invite_cache(bot, guild=None) -> dict:
+    """Snapshot invite use counts (the baseline join detection
+    compares against). Needs Manage Server; failure is logged
+    and reported in the return value, never raised into
+    on_ready."""
+    guilds = [guild] if guild is not None \
+        else list(getattr(bot, "guilds", None) or [])
+    result = {}
+    for item in guilds:
+        try:
+            invites = await item.invites()
+        except Exception as exc:
+            log.error("[ku] could not list invites in guild %s (%s) "
+                      "— KU join detection needs Manage Server",
+                      getattr(item, "id", "?"), type(exc).__name__)
+            result[getattr(item, "id", None)] = None
+            continue
+        _invite_uses_map(bot)[item.id] = {
+            invite.code: int(getattr(invite, "uses", 0) or 0)
+            for invite in invites or [] if getattr(invite, "code", None)}
+        result[item.id] = len(_invite_uses_map(bot)[item.id])
+    return result
+
+
+def on_invite_create(bot, invite) -> None:
+    guild = getattr(invite, "guild", None)
+    if guild is not None and getattr(invite, "code", None):
+        _invite_uses_map(bot).setdefault(guild.id, {})[invite.code] = \
+            int(getattr(invite, "uses", 0) or 0)
+
+
+def on_invite_delete(bot, invite) -> None:
+    guild = getattr(invite, "guild", None)
+    if guild is not None and getattr(invite, "code", None):
+        _invite_uses_map(bot).get(guild.id, {}).pop(invite.code, None)
+
+
+async def handle_member_join(bot, member,
+                             state_path: Path = STATE_PATH) -> dict:
+    """If the member joined through the tracked KU invite,
+    assign the KU Result role (only the KU channel stays
+    visible) and post one welcome mentioning them. Any other
+    join is left completely alone.
+
+    Detection: the tracked invite's use count rose since the
+    cached snapshot. One increment is consumed per join event,
+    so two students joining at once each get the role. A join
+    while the bot was offline, via a vanity URL, or when invite
+    listing is not permitted cannot be detected — the owner can
+    assign the role by hand for those."""
+    import discord
+    if getattr(member, "bot", False):
+        return {"joined_via_ku": False, "reason": "bot"}
+    guild = getattr(member, "guild", None)
+    stored = load_ku_private(state_path)
+    env_code = parse_invite_code(
+        os.getenv("KU_DISCORD_INVITE_URL", ""))
+    tracked = env_code or stored.get("invite_code")
+    if guild is None or not stored.get("channel_id") or not tracked \
+            or (stored.get("guild_id")
+                and int(stored["guild_id"]) != int(guild.id)):
+        if guild is not None:
+            await refresh_invite_cache(bot, guild)
+        return {"joined_via_ku": False, "reason": "not_setup"}
+    try:
+        invites = await guild.invites()
+    except Exception as exc:
+        log.error("[ku] member joined but invites cannot be listed "
+                  "(%s) — KU join detection needs Manage Server",
+                  type(exc).__name__)
+        return {"joined_via_ku": False, "reason": "invites_unavailable"}
+    current = {invite.code: int(getattr(invite, "uses", 0) or 0)
+               for invite in invites or []
+               if getattr(invite, "code", None)}
+    cache = _invite_uses_map(bot).setdefault(guild.id, {})
+    if tracked not in current:
+        _invite_uses_map(bot)[guild.id] = current
+        log.error("[ku] tracked KU invite no longer exists; "
+                  "re-run /ku-setup")
+        return {"joined_via_ku": False, "reason": "invite_missing"}
+    # No cached baseline (cache refresh failed at startup): the
+    # first join cannot be attributed — baseline now instead of
+    # guessing and restricting the wrong member.
+    delta = current[tracked] - cache.get(tracked, current[tracked])
+    new_cache = dict(current)
+    if delta > 0:
+        # Consume one increment for this join; keep any extra
+        # increments for the join events still to come.
+        new_cache[tracked] = current[tracked] - delta + 1
+    else:
+        for code, uses in current.items():
+            if uses > cache.get(code, uses):
+                new_cache[code] = cache.get(code, uses) + 1
+                break
+    _invite_uses_map(bot)[guild.id] = new_cache
+    if delta <= 0:
+        return {"joined_via_ku": False, "reason": "other_invite"}
+
+    role = guild.get_role(int(stored["role_id"])) \
+        if stored.get("role_id") \
+        and callable(getattr(guild, "get_role", None)) else None
+    channel = guild.get_channel(int(stored["channel_id"])) \
+        if callable(getattr(guild, "get_channel", None)) else None
+    if role is None or channel is None:
+        log.error("[ku] KU role/channel missing on join; "
+                  "re-run /ku-setup")
+        return {"joined_via_ku": True, "reason": "setup_incomplete",
+                "role_assigned": False, "welcomed": False}
+    role_assigned = False
+    if int(role.id) not in {int(r.id) for r in
+                            (getattr(member, "roles", None) or [])}:
+        try:
+            await member.add_roles(
+                role, reason="Joined through the KU result invite")
+            role_assigned = True
+        except Exception as exc:
+            log.error("[ku] could not assign KU role (%s) — bot "
+                      "role must be above 'KU Result'",
+                      type(exc).__name__)
+            return {"joined_via_ku": True,
+                    "reason": "role_assign_failed",
+                    "role_assigned": False, "welcomed": False}
+    # A channel created since setup must not leak to KU members.
+    try:
+        await apply_channel_restrictions(guild, role, channel)
+    except Exception as exc:
+        log.error("[ku] restriction re-apply failed (%s)",
+                  type(exc).__name__)
+    welcomed = False
+    recent = getattr(bot, "_ku_welcomed_at", None)
+    if recent is None:
+        recent = {}
+        bot._ku_welcomed_at = recent
+    key = (int(guild.id), int(member.id))
+    if time.monotonic() - recent.get(key, -1e9) > 60:
+        try:
+            await channel.send(
+                welcome_text(member),
+                allowed_mentions=discord.AllowedMentions(
+                    everyone=False, roles=False,
+                    users=[discord.Object(id=int(member.id))]))
+            recent[key] = time.monotonic()
+            welcomed = True
+        except Exception as exc:
+            log.error("[ku] welcome message failed (%s)",
+                      type(exc).__name__)
+    log.info("[ku] member joined via KU invite; role assigned=%s "
+             "welcomed=%s", role_assigned, welcomed)
+    return {"joined_via_ku": True, "reason": "ku_invite",
+            "role_assigned": role_assigned, "welcomed": welcomed}
+
+
+async def on_channel_create(bot, channel,
+                            state_path: Path = STATE_PATH) -> bool:
+    """New channels must not become visible to KU-only members."""
+    guild = getattr(channel, "guild", None)
+    stored = load_ku_private(state_path)
+    if guild is None or not stored.get("role_id") \
+            or int(channel.id) == int(stored.get("channel_id") or 0) \
+            or (stored.get("guild_id")
+                and int(stored["guild_id"]) != int(guild.id)):
+        return False
+    role = guild.get_role(int(stored["role_id"])) \
+        if callable(getattr(guild, "get_role", None)) else None
+    if role is None:
+        return False
+    try:
+        await _ensure_overwrite(channel, role,
+                                "KU private channel setup",
+                                view_channel=False)
+        return True
+    except Exception as exc:
+        log.error("[ku] could not hide new channel %s from KU "
+                  "role (%s)", getattr(channel, "id", "?"),
+                  type(exc).__name__)
+        return False
+
+
+async def on_ready_ku(bot, state_path: Path = STATE_PATH) -> dict:
+    """Startup/reconnect: baseline invite uses and re-hide any
+    channel created while the bot was down. Never creates the
+    role/channel by itself — that is /ku-setup's job."""
+    cached = await refresh_invite_cache(bot)
+    stored = load_ku_private(state_path)
+    restricted = None
+    if stored.get("guild_id") and stored.get("role_id") \
+            and stored.get("channel_id"):
+        guild = next((g for g in (getattr(bot, "guilds", None) or [])
+                      if int(g.id) == int(stored["guild_id"])), None)
+        if guild is not None and callable(getattr(guild, "get_role", None)):
+            role = guild.get_role(int(stored["role_id"]))
+            channel = guild.get_channel(int(stored["channel_id"]))
+            if role is not None and channel is not None:
+                try:
+                    await _ensure_ku_channel_overwrites(
+                        guild, role, channel)
+                    restricted = await apply_channel_restrictions(
+                        guild, role, channel)
+                except Exception as exc:
+                    log.error("[ku] startup restriction check "
+                              "failed (%s)", type(exc).__name__)
+    return {"invite_cache": cached, "restricted": restricted}
+
+
+# ── /ku-check: symbol / registration / name lookup ────────────────────────
+# Backend: GET {KU_RESULT_API_URL}?q=… (minter). Response shape:
+# {ok, q, type: roll|registration|name, scannedNotices,
+#  scannedPdfs, matches: [{notice, date, link, pdf, page,
+#  heading, status: pass|subject-pass|fail|compartment|
+#  name-found|notice, roll?, reg?, courses?, conflict?, line?}],
+#  note}. Queries are never logged or stored anywhere here.
+
+def validate_ku_query(query: str) -> str:
+    query = " ".join(str(query or "").split())
+    if len(query) < 2 or len(query) > 60:
+        raise ValueError("Enter your symbol number, registration "
+                         "number, or name (2–60 characters).")
+    if any(ord(ch) < 32 for ch in query) or "@" in query \
+            or "<" in query or ">" in query:
+        raise ValueError("That does not look like a symbol number, "
+                         "registration number, or name.")
+    return query
+
+
+def ku_check_rate_limited(bot, user_id, now: float | None = None) -> bool:
+    """5 checks/minute/user; the query itself is never stored."""
+    now = time.monotonic() if now is None else now
+    times = getattr(bot, "_ku_check_times", None)
+    if times is None:
+        times = {}
+        bot._ku_check_times = times
+    recent = [t for t in times.get(int(user_id), [])
+              if now - t < KU_CHECK_RATE_WINDOW]
+    if len(recent) >= KU_CHECK_RATE_LIMIT:
+        times[int(user_id)] = recent
+        return True
+    recent.append(now)
+    times[int(user_id)] = recent
+    return False
+
+
+def _fetch_ku_check_json(url: str):
+    req = urllib.request.Request(
+        url, headers={"User-Agent": "FootballBot-KU-check/1.0"})
+    with urllib.request.urlopen(req, timeout=KU_CHECK_TIMEOUT) as resp:
+        return json.loads(resp.read(2 * 1024 * 1024).decode(
+            "utf-8", "replace"))
+
+
+async def fetch_ku_check(query: str, fetch=None) -> dict:
+    query = validate_ku_query(query)
+    base = os.getenv("KU_RESULT_API_URL", "").strip() \
+        or KU_CHECK_API_URL
+    url = base + ("&" if "?" in base else "?") \
+        + "q=" + urllib.parse.quote(query)
+    fetch = fetch or (lambda u: asyncio.to_thread(_fetch_ku_check_json, u))
+    data = await fetch(url)
+    if not isinstance(data, dict):
+        raise ValueError("KU result lookup returned no data")
+    return data
+
+
+def _md_escape(text) -> str:
+    return re.sub(r"([\\`*_~|])", r"\\\1", str(text or ""))[:300]
+
+
+def _safe_ku_link(url) -> str | None:
+    url = str(url or "")
+    return url if url.startswith("https://exam.ku.edu.np/") else None
+
+
+_KU_STATUS_LABELS = {
+    "pass": "✅ **Passed** — symbol number found in the pass list",
+    "subject-pass": "✅ **Passed subject(s)** — found in a "
+                    "subject-pass list",
+    "fail": "❌ **Failed** — found in the fail list",
+    "compartment": "⚠️ **Compartment / makeup** — found in the "
+                   "compartment list",
+    "name-found": "🔎 **Name found** in a result notice "
+                  "(this alone is not pass/fail)",
+    "notice": "🔎 Found in a result notice",
+}
+
+
+def format_ku_check(data: dict) -> str:
+    """Student-facing /ku-check reply (ephemeral in bot.py)."""
+    if not isinstance(data, dict) or not data.get("ok"):
+        return ("⚠️ KU result lookup is unavailable right now. "
+                "Try again shortly, check the KU section on "
+                "aayushlife.live, or see the official notices at "
+                "https://exam.ku.edu.np/")
+    matches = [m for m in (data.get("matches") or [])
+               if isinstance(m, dict)]
+    scanned = data.get("scannedNotices")
+    if not matches:
+        lines = ["🔎 **Not found** in the latest KU result "
+                 "notices scanned"
+                 + (f" ({scanned} notices)" if scanned else "")
+                 + "."]
+        lines.append("Not found does **not** mean failed — the "
+                     "result may not be published yet, or the "
+                     "symbol/registration number may differ. "
+                     "Check the number and try again.")
+        if data.get("type") == "name":
+            lines.append("Undergraduate result PDFs list symbol "
+                         "numbers, not names — search by symbol "
+                         "number or registration number instead.")
+        lines.append("Official notices: https://exam.ku.edu.np/")
+        return "\n".join(lines)[:1900]
+    lines = []
+    for match in matches[:5]:
+        lines.append(_KU_STATUS_LABELS.get(
+            str(match.get("status")), "🔎 Found in a result notice"))
+        notice = _md_escape(match.get("notice"))
+        date = str(match.get("date") or "")[:10]
+        if notice:
+            lines.append(f"🎓 {notice}" + (f" — {date}" if date else ""))
+        if match.get("heading"):
+            lines.append(_md_escape(match["heading"]))
+        details = []
+        if match.get("roll"):
+            details.append(f"Symbol: {match['roll']}")
+        if match.get("reg"):
+            details.append(f"Registration: {match['reg']}")
+        if match.get("page"):
+            details.append(f"PDF page: {match['page']}")
+        if details:
+            lines.append(" • ".join(details))
+        courses = [str(c) for c in (match.get("courses") or [])][:12]
+        if courses:
+            lines.append("Courses: " + ", ".join(courses))
+        if match.get("line"):
+            lines.append(_md_escape(match["line"]))
+        if match.get("conflict"):
+            lines.append("⚠️ This symbol appears in **both** pass "
+                         "and fail lists of the same PDF (scan "
+                         "reading can misread digits) — verify "
+                         "yourself in the official PDF page below.")
+        pdf = _safe_ku_link(match.get("pdf"))
+        if pdf:
+            lines.append(f"📄 Official PDF: {pdf}")
+        link = _safe_ku_link(match.get("link"))
+        if link:
+            lines.append(f"🔗 Notice: {link}")
+        lines.append("")
+    if len(matches) > 5:
+        lines.append(f"…and {len(matches) - 5} more match(es).")
+    lines.append("Always verify in the official PDF — scanned "
+                 "results can be misread.")
+    return "\n".join(lines).strip()[:1900]

@@ -134,7 +134,16 @@ class ShutdownConfirmView(discord.ui.View):
 
 class FootballBot(discord.Client):
     def __init__(self):
-        super().__init__(intents=discord.Intents.default())
+        # members=True is the privileged Server Members intent:
+        # on_member_join (KU invite detection) never fires
+        # without it. It must ALSO be enabled in the Discord
+        # Developer Portal (Bot → Privileged Gateway Intents →
+        # Server Members Intent), or login fails with
+        # PrivilegedIntentsRequired. Message content is not
+        # needed and stays off.
+        intents = discord.Intents.default()
+        intents.members = True
+        super().__init__(intents=intents)
         self.tree = app_commands.CommandTree(self)
         self._synced_guild_ids = set()
         self._ku_interaction_ids = set()
@@ -202,11 +211,42 @@ class FootballBot(discord.Client):
         ku_exam.ensure_running(self)
         log.info("[bot] Ready as %s", self.user)
         await self._sync_commands_once()
+        # Baseline KU invite use counts + re-hide any channel
+        # created while the bot was down. Never creates the KU
+        # role/channel by itself — that is /ku-setup (owner).
+        try:
+            await ku_exam.on_ready_ku(self)
+        except Exception as exc:
+            log.warning("[ku] startup KU check failed (%s)",
+                        type(exc).__name__)
         await self.change_presence(activity=discord.Game("⚽ Football Live"))
 
     async def on_resumed(self):
         barcelona_reminder.ensure_running(self)
         ku_exam.ensure_running(self)
+
+    async def on_member_join(self, member):
+        # Joined through the tracked KU invite → KU Result role
+        # (only the private KU channel visible) + one welcome.
+        # Every other join is left completely alone.
+        try:
+            await ku_exam.handle_member_join(self, member)
+        except Exception as exc:
+            log.warning("[ku] member-join handling failed (%s)",
+                        type(exc).__name__)
+
+    async def on_guild_channel_create(self, channel):
+        try:
+            await ku_exam.on_channel_create(self, channel)
+        except Exception as exc:
+            log.warning("[ku] new-channel restriction failed (%s)",
+                        type(exc).__name__)
+
+    async def on_invite_create(self, invite):
+        ku_exam.on_invite_create(self, invite)
+
+    async def on_invite_delete(self, invite):
+        ku_exam.on_invite_delete(self, invite)
 
     async def close(self):
         reminder_task = getattr(self, "barcelona_task", None)
@@ -309,9 +349,15 @@ async def cmd_help(interaction: discord.Interaction):
         "`/history` — past matches and alerts that were sent"
     ), inline=False)
     embed.add_field(name="🎓 KU exam results", value=(
+        "`/ku-check <symbol/registration/name>` — check your KU "
+        "result privately (KU + test channels)\n"
         "`/ku-result` — check KU exam results now (test channel only)\n"
         "`/ku-alerts on|off|status` — turn automatic KU result posts "
-        "on/off for a channel (server owner/admin)"
+        "on/off for a channel (server owner/admin)\n"
+        "`/ku-setup` — create the private KU channel + invite "
+        "(server owner/admin)\n"
+        "`/ku-invite` — show the KU channel invite link "
+        "(server owner/admin)"
     ), inline=False)
     embed.add_field(name="💬 Ask", value=(
         "`/ask` — plain words: follow a game, list live games, Barcelona's next match\n"
@@ -623,9 +669,18 @@ async def ku_alerts_cmd(
             state = "ON" if status["channel_enabled"] else "OFF"
             listing = "\n".join(f"• {label}" for label in labels) \
                 or "• (none — alerts are off everywhere)"
+            private = ku_exam.ku_private_status()
+            setup_line = (
+                f"\nPrivate KU channel: <#{private['channel_id']}> "
+                f"(alerts {'ON' if private['alerts_on'] else 'OFF'}; "
+                "invite via /ku-invite)"
+                if private["configured"] else
+                "\nPrivate KU channel: not set up yet "
+                "(run /ku-setup)")
             await interaction.followup.send(
                 f"🎓 KU result alerts are **{state}** in "
-                f"<#{target.id}>.\nEnabled channels:\n{listing}",
+                f"<#{target.id}>.\nEnabled channels:\n{listing}"
+                f"{setup_line}",
                 ephemeral=True)
             return
         result = await ku_exam.set_alerts_enabled(
@@ -655,6 +710,125 @@ async def ku_alerts_cmd(
             f"🔕 KU result alerts {note}: <#{target.id}> — no new "
             f"results will post there.\nEnabled channels: {listing}",
             ephemeral=True)
+
+
+@bot.tree.command(
+    name="ku-setup",
+    description="Create/repair the private KU channel, role and invite (owner/admin)")
+@app_commands.default_permissions(administrator=True)
+async def ku_setup_cmd(interaction: discord.Interaction):
+    # Owner/admin only; the invite link is ephemeral (only the
+    # person who ran setup sees it) so it can be put on the site
+    # deliberately, not leaked by a test-channel post.
+    if not ku_exam.can_manage_alerts(interaction):
+        await interaction.response.send_message(
+            "Only the server owner or an administrator can run "
+            "KU setup.", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
+    try:
+        result = await ku_exam.setup_ku_private(bot, interaction.guild)
+    except ku_exam.KuSetupError as exc:
+        await interaction.followup.send(f"⚠️ {exc}", ephemeral=True)
+        return
+    except Exception as exc:
+        log.warning("[ku] /ku-setup failed (%s)", type(exc).__name__)
+        await interaction.followup.send(
+            "⚠️ KU setup failed unexpectedly — check the bot log "
+            "and its permissions, then run /ku-setup again "
+            "(re-running is safe).", ephemeral=True)
+        return
+    lines = [
+        "✅ **Private KU channel ready**",
+        f"• Channel: <#{result['channel_id']}> "
+        f"(#{result['channel_name']}"
+        + (", newly created" if result["channel_created"]
+           else ", reused") + ") — private, KU Result role only",
+        "• Role: **KU Result**"
+        + (" (newly created)" if result["role_created"] else " (reused)")
+        + " — hidden from every other channel",
+        "• Alerts: **ON** in the KU channel (only new results "
+        "from now, PDF attached, KU role mentioned)",
+        "• Instructions: pinned in the KU channel",
+        f"• Invite link (put this on the site): {result['invite_url']}",
+        "People joining through that link join the server, then "
+        "automatically get the KU Result role, so they see only "
+        "the KU channel. Existing members are unaffected.",
+    ]
+    for warning in result["warnings"]:
+        lines.append(f"⚠️ {warning}")
+    await interaction.followup.send("\n".join(lines)[:2000],
+                                    ephemeral=True)
+
+
+@bot.tree.command(
+    name="ku-invite",
+    description="Show the private KU channel invite link (owner/admin)")
+@app_commands.default_permissions(administrator=True)
+async def ku_invite_cmd(interaction: discord.Interaction):
+    if not ku_exam.can_manage_alerts(interaction):
+        await interaction.response.send_message(
+            "Only the server owner or an administrator can see "
+            "the KU invite link.", ephemeral=True)
+        return
+    status = ku_exam.ku_private_status()
+    if not status["configured"]:
+        await interaction.response.send_message(
+            "KU private channel is not set up yet — run "
+            "`/ku-setup` first (in the test channel).",
+            ephemeral=True)
+        return
+    await interaction.response.send_message(
+        f"🎓 KU channel: <#{status['channel_id']}> "
+        f"(#{status.get('channel_name', 'ku')})\n"
+        f"Alerts there: **{'ON' if status['alerts_on'] else 'OFF'}**\n"
+        f"Invite link: {status.get('invite_url') or '(missing — re-run /ku-setup)'}",
+        ephemeral=True)
+
+
+@bot.tree.command(
+    name="ku-check",
+    description="Check your KU result by symbol number, registration number, or name")
+@app_commands.describe(
+    query="Symbol number (e.g. 12649), registration number (e.g. 041103-25), or name")
+async def ku_check_cmd(interaction: discord.Interaction, query: str):
+    # KU + test channels only, ephemeral reply: a student's
+    # symbol/registration number is never posted publicly, and
+    # the query is never logged or stored.
+    if not ku_exam.ku_check_allowed(interaction.channel_id):
+        status = ku_exam.ku_private_status()
+        where = (f"<#{status['channel_id']}>" if status["configured"]
+                 else "the KU channel (not set up yet)")
+        await interaction.response.send_message(
+            f"Use `/ku-check` in {where} — your reply stays "
+            "private there.", ephemeral=True)
+        return
+    try:
+        query = ku_exam.validate_ku_query(query)
+    except ValueError as exc:
+        await interaction.response.send_message(str(exc),
+                                                ephemeral=True)
+        return
+    if ku_exam.ku_check_rate_limited(bot, interaction.user.id):
+        await interaction.response.send_message(
+            "Too many checks — wait a minute and try again.",
+            ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
+    try:
+        data = await ku_exam.fetch_ku_check(query)
+    except Exception as exc:  # never log the query itself
+        log.warning("[ku] /ku-check lookup failed (%s)",
+                    type(exc).__name__)
+        await interaction.followup.send(
+            "⚠️ KU result lookup is unavailable right now "
+            "(it may not be deployed yet). Try the KU section "
+            "on aayushlife.live, or the official notices at "
+            "https://exam.ku.edu.np/", ephemeral=True)
+        return
+    await interaction.followup.send(
+        ku_exam.format_ku_check(data), ephemeral=True,
+        allowed_mentions=discord.AllowedMentions.none())
 
 
 @bot.tree.command(name="scoreboard", description="Live scoreboard in the test channel (NPL + top games)")

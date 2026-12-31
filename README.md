@@ -34,6 +34,25 @@ cards and other big moments, and answers plain-word questions like
   (`@everyone`); other channels tag `@everyone` only if the bot has
   the Mention Everyone permission there. Turning a channel on never
   sends old results there — only future new ones.
+- **Private KU channel** — `/ku-setup` (owner/admin) creates a
+  `KU Result` role (no permissions) and a private `#ku` text
+  channel (or `#ku-results` if a voice channel named `Ku` already
+  exists), turns alerts ON there, pins instructions, and returns a
+  permanent invite link (only to the person who ran setup — put it
+  on the website). Discord invites join the *server*, not a channel
+  alone, so the bot tracks that invite: a student joining through
+  it automatically gets the `KU Result` role, which is hidden from
+  every other channel, so they see only the KU channel and get a
+  welcome message. Existing members without the role are
+  unaffected; the server owner/admins always see everything.
+  Students check their own result privately with `/ku-check`
+  (symbol number, registration number, or name — replies are
+  ephemeral and queries are never logged or stored). There is no
+  `/ku-join` self-assign command on purpose: taking the role hides
+  every other channel, so it is only given via the invite (or by
+  hand by an admin). Joins while the bot is offline, via a vanity
+  URL, or without the permissions below cannot be detected —
+  assign the role by hand for those.
 
 ## Commands
 
@@ -54,6 +73,9 @@ cards and other big moments, and answers plain-word questions like
 | `/help` | Show all commands |
 | `/ku-result` | Check KU exam results now (test channel only) |
 | `/ku-alerts on/off/status [channel]` | Turn automatic KU result posts on/off for a channel, or list enabled channels (server owner/admin only; default channel is the current one) |
+| `/ku-setup` | Create/repair the private KU channel, `KU Result` role, pinned instructions and permanent invite; alerts turn ON there. Reply (with the invite link) is private to you (server owner/admin only; safe to re-run) |
+| `/ku-invite` | Show the private KU channel invite link and setup state, privately (server owner/admin only) |
+| `/ku-check <symbol/registration/name>` | Check your KU result — private reply, KU + test channels only, rate-limited |
 | `/maintenance` | Silence or resume the bot (server owner only) |
 | `/shutdown` | Stop the bot (server owner only) |
 
@@ -88,8 +110,30 @@ cp .env.example .env
 | `BARCELONA_REMINDER_CHANNEL_ID` | Discord channel ID where Barça reminders are posted. |
 | `SCOREBOARD_CHANNEL_ID` | Discord channel ID where the scoreboard auto-starts. |
 | `MAINTENANCE_OWNER_ID` | Optional: a Discord user ID allowed to use `/maintenance` and `/shutdown` even when they are not the server owner. |
+| `KU_DISCORD_INVITE_URL` | Optional: override the KU invite link reported/tracked by `/ku-setup` and `/ku-invite` (e.g. a custom link you made by hand). The invite code in it is what join detection tracks. |
+| `KU_RESULT_API_URL` | Optional: KU result lookup API base for `/ku-check`. Default: `https://minter.balenshah.tech/api/ku-result`. |
 
 Never share your `.env` file or commit it — it is in `.gitignore`.
+
+### Discord permissions for the private KU channel
+
+Before deploying the KU private-channel feature:
+
+1. In the [Discord Developer Portal](https://discord.com/developers/applications)
+   → your app → **Bot** → **Privileged Gateway Intents**, enable
+   **Server Members Intent**. The bot requests it in code; without
+   the portal toggle it will not log in at all.
+2. Give the bot these server permissions (Administrator is *not*
+   required): **Manage Roles, Manage Channels, Manage Server**
+   (to list invites for join detection), **Create Instant Invite,
+   Manage Messages** (pin instructions), **View Channel, Send
+   Messages, Read Message History**.
+3. Drag the bot's role **above** the `KU Result` role in Server
+   Settings → Roles, or it cannot assign that role to new members.
+4. Deploy, then run **`/ku-setup`** in the test channel. It replies
+   privately with the invite link to put on the website. Re-running
+   `/ku-setup` is safe — it reuses/repairs everything and never
+   duplicates the role, channel, invite, or pinned instructions.
 
 A Discord bot token must have only one active bot process. Stop any other
 copy of the bot before starting this one.

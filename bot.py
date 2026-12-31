@@ -351,6 +351,9 @@ async def cmd_help(interaction: discord.Interaction):
     embed.add_field(name="🎓 KU exam results", value=(
         "`/ku-check <symbol/registration/name>` — check your KU "
         "result privately (KU + test channels)\n"
+        "`/ku-watch <code>` — bot searches every new result and "
+        "pings you pass/fail (or `/ask my result code is 12730, "
+        "notify me pass or fail when it publishes`)\n"
         "`/ku-result` — check KU exam results now (test channel only)\n"
         "`/ku-alerts on|off|status` — turn automatic KU result posts "
         "on/off for a channel (server owner/admin)\n"
@@ -360,7 +363,8 @@ async def cmd_help(interaction: discord.Interaction):
         "(server owner/admin)"
     ), inline=False)
     embed.add_field(name="💬 Ask", value=(
-        "`/ask` — plain words: follow a game, list live games, Barcelona's next match\n"
+        "`/ask` — plain words: follow a game, list live games, "
+        "Barcelona's next match, KU result code watch\n"
         "`/nextbarca` — Barcelona's next match and reminder time"
     ), inline=False)
     embed.add_field(name="🛠 Bot", value=(
@@ -828,6 +832,70 @@ async def ku_check_cmd(interaction: discord.Interaction, query: str):
         return
     await interaction.followup.send(
         ku_exam.format_ku_check(data), ephemeral=True,
+        allowed_mentions=discord.AllowedMentions.none())
+
+
+@bot.tree.command(
+    name="ku-watch",
+    description="Watch your KU symbol code — bot pings pass/fail when result publishes")
+@app_commands.describe(
+    code="Symbol/registration code (e.g. 12730), or: off / status",
+    program="Optional program, e.g. Computer Engineering")
+async def ku_watch_cmd(interaction: discord.Interaction, code: str,
+                       program: str = ""):
+    # KU + test only, ephemeral confirm: code stored in bot
+    # state to search future results, never logged.
+    if not ku_exam.ku_check_allowed(interaction.channel_id):
+        status = ku_exam.ku_private_status()
+        where = (f"<#{status['channel_id']}>" if status["configured"]
+                 else "the private KU channel")
+        await interaction.response.send_message(
+            f"Use `/ku-watch` in {where} — or say there: "
+            f"`/ask my result code is 12730, notify me pass or "
+            f"fail when it publishes` (your own code).",
+            ephemeral=True)
+        return
+    raw = (code or "").strip().lower()
+    action = raw if raw in ("off", "status") else "on"
+    await interaction.response.defer(ephemeral=True)
+    try:
+        result = await ku_exam.set_symbol_watch(
+            bot, interaction.user.id, interaction.channel_id,
+            None if action != "on" else code, action=action,
+            program=program)
+    except ValueError as exc:
+        await interaction.followup.send(str(exc), ephemeral=True)
+        return
+    except Exception as exc:
+        log.warning("[ku] /ku-watch failed (%s)", type(exc).__name__)
+        await interaction.followup.send(
+            "⚠️ Could not set the watch right now — try again "
+            "shortly.", ephemeral=True)
+        return
+    if result["action"] == "off":
+        text = ("🎓 KU result watch **off**." if result["removed"]
+                else "🎓 No KU result watch was on for you here.")
+    elif result["action"] == "status":
+        text = ("🎓 Watching " + ", ".join(
+            f"`{w['query']}`" for w in result["watches"])
+            + " — checked every 30 seconds, pass/fail ping once "
+              "when a new result contains your code."
+            if result["watches"] else
+            "🎓 No KU result watch on for you in this channel.")
+    else:
+        text = (f"🎓 **Watching `{result['query']}`** — I check "
+                f"every 30 seconds, search each new result "
+                f"myself, and mention you here once with "
+                f"**pass/fail** when it publishes. "
+                f"Stop: `/ku-watch off`.")
+        if result.get("found"):
+            text += ("\n\nAlready found in the latest result:\n"
+                     + ku_exam.format_ku_check(result["found"]))
+        else:
+            text += ("\nNot in the latest published results yet "
+                     "— that does not mean failed.")
+    await interaction.followup.send(
+        text[:1900], ephemeral=True,
         allowed_mentions=discord.AllowedMentions.none())
 
 
@@ -1331,7 +1399,7 @@ async def cmd_watching(interaction: discord.Interaction,
 
 # ── /ask ────────────────────────────────────────────────────────────────────
 @bot.tree.command(name="ask", description="Ask about live matches in plain words")
-@app_commands.describe(text="e.g. 'follow the Gambia game', 'what games are live?', 'when do Barcelona play next?'")
+@app_commands.describe(text="e.g. 'follow the Gambia game', or 'my result code is 12730, notify me pass or fail when it publishes'")
 async def cmd_ask(interaction: discord.Interaction, text: str):
     guild = getattr(interaction, "guild", None)
     guild_channels: list[dict] = []

@@ -76,6 +76,7 @@ cards and other big moments, and answers plain-word questions like
 | `/ku-setup` | Create/repair the private KU channel, `KU Result` role, pinned instructions and permanent invite; alerts turn ON there. Reply (with the invite link) is private to you (server owner/admin only; safe to re-run) |
 | `/ku-invite` | Show the private KU channel invite link and setup state, privately (server owner/admin only) |
 | `/ku-check <symbol/registration/name>` | Check your KU result — private reply, KU + test channels only, rate-limited |
+| `/ku-watch <code> [program]` / `/ask my result code is 12730, notify me pass or fail when it publishes` | Personal watch: bot checks every 30s, searches each new result itself, mentions you once with pass/fail + failed subjects + PDF. `/ku-watch off/status` stops/shows it. KU + test channels only; code stored in bot state, never logged |
 | `/maintenance` | Silence or resume the bot (server owner only) |
 | `/shutdown` | Stop the bot (server owner only) |
 

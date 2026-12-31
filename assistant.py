@@ -30,6 +30,7 @@ import re
 
 import barcelona_reminder
 import db
+import ku_exam
 from normalizer import team_name_matches
 import providers as prov
 import watch as wmod
@@ -40,7 +41,7 @@ log = logging.getLogger("assistant")
 INTENTS = (
     "SEARCH_MATCH", "MATCH_DETAILS", "LIVE_MATCHES", "FOLLOW_MATCH",
     "UNFOLLOW_MATCH", "SET_ALERTS", "MATCH_TIMELINE", "TEAM_FIXTURES",
-    "HELP",
+    "HELP", "KU_RESULT_WATCH", "KU_RESULT_WATCH_OFF",
 )
 
 # The AI model gets this long to parse one /ask sentence; on timeout the
@@ -140,9 +141,9 @@ def _precheck(text: str) -> dict | None:
 
 
 _AI_PROMPT = """You parse a Discord user's request about a live sports game into STRICT JSON only — no other text, no markdown, no explanation:
-{"intent": "<one of SEARCH_MATCH, MATCH_DETAILS, LIVE_MATCHES, FOLLOW_MATCH, UNFOLLOW_MATCH, SET_ALERTS, MATCH_TIMELINE, TEAM_FIXTURES, HELP>", "game_id": "<digits the user typed, or null>", "team": "<team name the user typed, or null>", "events": ["<event kind>", ...] or null, "detail": "simple|advanced" or null, "channel": "<channel name or id the user typed, or null>", "note": "<one short line>"}
+{"intent": "<one of SEARCH_MATCH, MATCH_DETAILS, LIVE_MATCHES, FOLLOW_MATCH, UNFOLLOW_MATCH, SET_ALERTS, MATCH_TIMELINE, TEAM_FIXTURES, HELP, KU_RESULT_WATCH, KU_RESULT_WATCH_OFF>", "game_id": "<digits the user typed, or null>", "team": "<team name the user typed, or null>", "events": ["<event kind>", ...] or null, "detail": "simple|advanced" or null, "channel": "<channel name or id the user typed, or null>", "note": "<one short line>"}
 Rules:
-- intent is FOLLOW_MATCH when the user wants alerts/updates for a game, UNFOLLOW_MATCH when they want to stop following it, MATCH_DETAILS when they only want to see it now, SEARCH_MATCH when they want to find a game, LIVE_MATCHES when they want to browse what is live, SET_ALERTS when they want to change which alerts they get, MATCH_TIMELINE when they want the goal/card events so far, TEAM_FIXTURES when they ask when a team plays next, HELP when they ask what you can do.
+- intent is KU_RESULT_WATCH when the user gives their KU exam symbol/registration code and wants pass/fail notification when the result publishes (put the code exactly as typed in game_id), KU_RESULT_WATCH_OFF when they want to stop that KU result watch, FOLLOW_MATCH when the user wants alerts/updates for a game, UNFOLLOW_MATCH when they want to stop following it, MATCH_DETAILS when they only want to see it now, SEARCH_MATCH when they want to find a game, LIVE_MATCHES when they want to browse what is live, SET_ALERTS when they want to change which alerts they get, MATCH_TIMELINE when they want the goal/card events so far, TEAM_FIXTURES when they ask when a team plays next, HELP when they ask what you can do.
 - game_id is ONLY digits the user actually typed. Never invent an id — use null and put the team name in "team" instead.
 - "Barcelona" means FC Barcelona only, never "Barcelona II", "Barcelona B" or "Barça Atlètic" — a reserve team is only meant when the user names its suffix.
 - team is the team name as the user typed it, or null.
@@ -359,7 +360,8 @@ async def _validate_intent(parsed: dict, live_games: list[dict],
     if intent not in INTENTS:
         return {"ok": False, "error": "I couldn't tell what you wanted — "
                                       "try 'help' to see what I can do."}
-    if intent in ("HELP", "LIVE_MATCHES"):
+    if intent in ("HELP", "LIVE_MATCHES", "KU_RESULT_WATCH",
+                  "KU_RESULT_WATCH_OFF"):
         return {"ok": True, "intent": intent, "game_id": None,
                 "team": None, "events": None,
                 "detail": parsed.get("detail"), "channel": None,
@@ -666,6 +668,8 @@ _HELP_TEXT = (
     "• **Timeline** — “show the timeline for the Gambia game”\n"
     "• **Fixtures** — “when do Barcelona play next?”\n"
     "• **Highest scoring** — “show me the highest scoring game live”\n"
+    "• **KU result** — “my result code is 12730, notify me pass "
+    "or fail when it publishes” (KU/test channel)\n"
     "I only know live games from the live scores feed, and I only "
     "have fixtures for Barcelona — I won't guess a game or a fixture."
 )
@@ -788,11 +792,74 @@ async def _send(interaction, content: str, view=None,
             await _channel_send(interaction, part, view=part_view)
 
 
+async def _ku_watch_reply(interaction, req: dict) -> str:
+    """Execute a KU symbol-watch request; ephemeral reply text."""
+    channel_id = getattr(interaction, "channel_id", None)
+    if not ku_exam.ku_check_allowed(channel_id):
+        status = ku_exam.ku_private_status()
+        where = (f"<#{status['channel_id']}>" if status["configured"]
+                 else "the private KU channel (join via the Discord "
+                      "link in the KU section on aayushlife.live)")
+        return (f"🎓 For your privacy, set your KU result watch in "
+                f"{where} — say it there in plain words, e.g. "
+                f"`/ask my result code is 12730, notify me pass or "
+                f"fail when it publishes` (your own code).")
+    if req.get("action") == "need_code":
+        return ("🎓 I can watch your KU result — tell me your "
+                "**symbol number** (e.g. `12730`) or registration "
+                "number, like: `/ask my result code is 12730, "
+                "notify me pass or fail when it publishes`.")
+    bot = getattr(interaction, "client", None)
+    user_id = int(getattr(getattr(interaction, "user", None), "id", 0) or 0)
+    result = await ku_exam.set_symbol_watch(
+        bot, user_id, int(channel_id), req.get("query"),
+        action=req.get("action") or "on",
+        program=req.get("program") or "")
+    if result["action"] == "off":
+        return ("🎓 KU result watch **off** — I will not search "
+                "new results for your code or ping you."
+                if result["removed"] else
+                "🎓 You have no KU result watch on in this channel.")
+    if result["action"] == "status":
+        if not result["watches"]:
+            return "🎓 No KU result watch on for you in this channel."
+        codes = ", ".join(f"`{w['query']}`" for w in result["watches"])
+        return (f"🎓 Watching {codes} — I check every 30 seconds "
+                f"and will mention you here once with pass/fail "
+                f"when a new result contains your code.")
+    lines = [f"🎓 **Watching your KU result** — code "
+             f"`{result['query']}`"
+             + (f" ({result['program']})" if result.get("program") else "")
+             + ".",
+             "I check exam.ku.edu.np **every 30 seconds**. As soon "
+             "as a new result publishes, I search it myself and "
+             "mention you here **once** with **pass/fail** "
+             "(+ failed courses and the official PDF). "
+             "Stop anytime: `/ku-watch off`."]
+    if result.get("found"):
+        lines.append("\nAlready found in the latest published "
+                     "result:\n" + ku_exam.format_ku_check(result["found"]))
+        lines.append("Watch stays on for the next new result too.")
+    else:
+        lines.append("Not in the latest published results yet — "
+                     "that does not mean failed.")
+    return "\n".join(lines)
+
+
 async def _handle_ask(interaction, text: str, model,
                       channels: list[dict] | None,
                       deferred: bool = True) -> None:
     async def _reply(content: str, view=None) -> None:
         await _send(interaction, content, view=view, deferred=deferred)
+
+    # KU result watch in plain words — deterministic first, so
+    # "my result code is 12730, notify me pass or fail when it
+    # publishes" works even if the AI model is down. The AI
+    # prompt also knows KU_RESULT_WATCH for other phrasings.
+    ku_req = ku_exam.parse_ku_watch_request(text)
+    if ku_req is not None:
+        await _reply(await _ku_watch_reply(interaction, ku_req))
+        return
 
     try:
         raw = await prov.onex_live_raw()
@@ -824,6 +891,14 @@ async def _handle_ask(interaction, text: str, model,
 
     if intent == "HELP":
         await _reply(_HELP_TEXT)
+        return
+
+    if intent in ("KU_RESULT_WATCH", "KU_RESULT_WATCH_OFF"):
+        req = ({"action": "off"} if intent == "KU_RESULT_WATCH_OFF"
+               else {"action": "on", "query": parsed.get("game_id")})
+        if req["action"] == "on" and not req.get("query"):
+            req = {"action": "need_code"}
+        await _reply(await _ku_watch_reply(interaction, req))
         return
 
     if intent == "LIVE_MATCHES":

@@ -72,6 +72,16 @@ Behaviour:
   - /ku-check (KU + test channels, ephemeral) looks a symbol/
     registration/name up via the minter KU result API; queries
     are never logged or stored, and are rate-limited per user.
+  - Personal symbol watch (/ku-watch or /ask plain words, e.g.
+    "my result code is 12730, notify me pass or fail when it
+    publishes"): stored per user in this state file (the code
+    must be stored to search future results; never logged).
+    Existing results are searched immediately; future new
+    results are searched automatically on the 30s poll and the
+    user is mentioned once in the KU/test channel where they
+    asked, with pass/fail + failed courses + official PDF.
+    A new result that does not contain the code does not ping
+    (it may be another program) and the watch stays on.
 """
 import asyncio
 import html
@@ -339,6 +349,38 @@ def _normalise_ku_private(raw) -> dict:
     return out
 
 
+def _normalise_symbol_watches(raw) -> list[dict]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ValueError("Invalid KU exam state; refusing to discard it")
+    out=[]
+    for w in raw[:500]:
+        if not isinstance(w, dict):
+            continue
+        try:
+            uid=int(w["user_id"]); cid=int(w["channel_id"])
+            q=validate_symbol_query(str(w.get("query") or ""))
+        except Exception:
+            continue
+        def ids(key):
+            v=w.get(key) or []
+            return sorted({int(i) for i in v if str(i).isdigit()})[-100:] if isinstance(v,list) else []
+        pending={}
+        if isinstance(w.get("pending_posts"), dict):
+            for k,v in list(w["pending_posts"].items())[:20]:
+                if str(k).isdigit() and isinstance(v,dict):
+                    pending[str(int(k))]={"post":_pending_post(v.get("post") or {"id":int(k)}),
+                                          "attempts":int(v.get("attempts") or 0)}
+        item={"user_id":uid,"channel_id":cid,"query":q,
+              "program":str(w.get("program") or "")[:80],
+              "baseline_ids":ids("baseline_ids"),"notified_ids":ids("notified_ids"),
+              "pending_posts":pending,"created_at":int(w.get("created_at") or 0)}
+        if item not in out:
+            out.append(item)
+    return out
+
+
 def _normalise_state(data: dict) -> dict:
     """State v4: enabled channels + per-channel delivered + pending
     + ku_private setup + baselined flag.
@@ -405,6 +447,8 @@ def _normalise_state(data: dict) -> dict:
     return {"seen": sorted(known)[-_MAX_SEEN:], "delivered": delivered,
             "pending": pending, "enabled_channels": enabled,
             "ku_private": _normalise_ku_private(data.get("ku_private")),
+            "symbol_watches": _normalise_symbol_watches(
+                data.get("symbol_watches")),
             "baselined": bool(baselined)}
 
 
@@ -413,7 +457,8 @@ def _pending_post(post: dict) -> dict:
             if k in post}
 
 
-def _baseline_state(ids, enabled=None, ku_private=None) -> dict:
+def _baseline_state(ids, enabled=None, ku_private=None,
+                    symbol_watches=None) -> dict:
     ids = sorted({int(i) for i in ids})[-_MAX_SEEN:]
     enabled = _normalise_enabled(enabled)
     delivered = {name: list(ids) for name in DEFAULT_ENABLED}
@@ -422,6 +467,7 @@ def _baseline_state(ids, enabled=None, ku_private=None) -> dict:
     return {"seen": ids, "delivered": delivered, "pending": {},
             "enabled_channels": enabled,
             "ku_private": _normalise_ku_private(ku_private),
+            "symbol_watches": _normalise_symbol_watches(symbol_watches),
             "baselined": True}
 
 
@@ -645,7 +691,8 @@ async def set_alerts_enabled(bot, channel, enabled: bool, fetch=None,
                 keys.remove(key)
             state = _baseline_state(
                 ids, enabled=keys,
-                ku_private=state.get("ku_private") if state else None)
+                ku_private=state.get("ku_private") if state else None,
+                symbol_watches=state.get("symbol_watches") if state else None)
             _save_state(state, state_path)
             return {"key": key, "channel_id": int(channel.id),
                     "enabled": enabled, "changed": True,
@@ -838,7 +885,8 @@ async def _poll_once_locked(bot, fetch=None, state_path: Path = STATE_PATH,
         _save_state(_baseline_state(
             (p["id"] for p in results),
             enabled=state["enabled_channels"] if state else None,
-            ku_private=state.get("ku_private") if state else None),
+            ku_private=state.get("ku_private") if state else None,
+            symbol_watches=state.get("symbol_watches") if state else None),
             state_path)
         log.info("[ku] baselined %d existing result(s); watching for new",
                  len(results))
@@ -864,6 +912,7 @@ async def _poll_once_locked(bot, fetch=None, state_path: Path = STATE_PATH,
     known.update(int(p["id"]) for p in results)
 
     ku_private = state.get("ku_private") or {}
+    symbol_watches = state.get("symbol_watches") or []
 
     def persist():
         _save_state({"seen": sorted(known),
@@ -871,6 +920,7 @@ async def _poll_once_locked(bot, fetch=None, state_path: Path = STATE_PATH,
                      "pending": pending,
                      "enabled_channels": enabled,
                      "ku_private": ku_private,
+                     "symbol_watches": symbol_watches,
                      "baselined": True}, state_path)
 
     # Candidates: pending retries (even if aged out of latest list)
@@ -890,6 +940,8 @@ async def _poll_once_locked(bot, fetch=None, state_path: Path = STATE_PATH,
     todo.sort(key=lambda p: int(p["id"]))
 
     if not todo:
+        if not manual:
+            await _process_symbol_watches(bot, symbol_watches, [], persist)
         persist()  # record known ids spotted while channels were off
         if manual and results and coalesce:
             return {"baselined": 0, "posted": 0, "coalesced": True}
@@ -972,6 +1024,13 @@ async def _poll_once_locked(bot, fetch=None, state_path: Path = STATE_PATH,
             log.info("[ku] posted new result %s to %s channel", pid, name)
         if successes:
             posted += 1
+    if not manual:
+        # Search the user's code in every genuinely new result
+        # (not baselined/old ones) and ping pass/fail once.
+        new_posts = [p for p in todo
+                     if any(int(p["id"]) not in w["baseline_ids"]
+                            for w in symbol_watches)]
+        await _process_symbol_watches(bot, symbol_watches, new_posts, persist)
     out = {"baselined": 0, "posted": posted,
            "delivered": delivered_count, "failed": failed}
     return out
@@ -1040,6 +1099,12 @@ def instructions_text() -> str:
         "is private — only you see it. Name search only works "
         "where KU prints names (some master-level lists); "
         "undergraduate PDFs list roll numbers, not names.\n"
+        "• Want **your own** pass/fail ping? Say in plain words: "
+        "`/ask my result code is 12730, notify me pass or fail "
+        "when it publishes` (use your own code), or "
+        "`/ku-watch 12730`. The bot searches every new result "
+        "itself and mentions you here once with pass/fail. "
+        "`/ku-watch off` stops it.\n"
         "• \"Not found\" does **not** mean failed — verify in the "
         "official PDF page the reply links to.\n"
         "• `/ku-alerts status` shows which channels alerts post "
@@ -1058,7 +1123,10 @@ def welcome_text(member) -> str:
         "for you in this channel — new results post here "
         "automatically (checked every 30 seconds, PDF attached).\n"
         "Check your result privately with `/ku-check` + your "
-        "symbol number or registration number. "
+        "symbol number or registration number, or tell the bot "
+        "`/ask my result code is <your code>, notify me pass or "
+        "fail when it publishes` and it will search new results "
+        "itself and ping you. "
         "Full instructions are in the pinned message above. "
         "To stop notifications for yourself, mute this channel "
         "(long-press / right-click → Mute Channel)."
@@ -1889,3 +1957,236 @@ def format_ku_check(data: dict) -> str:
     lines.append("Always verify in the official PDF — scanned "
                  "results can be misread.")
     return "\n".join(lines).strip()[:1900]
+
+
+# ── Personal symbol watch ────────────────────────────────────────────────
+# /ku-watch + /ask plain words. The code is stored (needed to
+# search future PDFs) in ku_exam_state.json, never logged.
+
+def validate_symbol_query(query: str) -> str:
+    """Symbol (digits) or registration (digits-digits) only —
+    names cannot be watched honestly (UG PDFs print no names)."""
+    q = "".join(str(query or "").split()).upper()
+    if re.fullmatch(r"\d{3,10}", q) or re.fullmatch(r"\d{3,8}-\d{1,4}", q):
+        return q
+    raise ValueError("Give your symbol number (e.g. 12730) or "
+                     "registration number (e.g. 041103-25). "
+                     "Names cannot be watched — KU result PDFs "
+                     "list symbol numbers, not names.")
+
+
+_KU_WATCH_CODE_RE = re.compile(r"\b(\d{3,8}-\d{1,4}|\d{3,10})\b")
+_KU_WATCH_WORDS = ("notify", "tell me", "alert", "watch", "remind",
+                   "publish", "pass or fail", "pass/fail", "when it comes",
+                   "when my result", "search it", "check it yourself")
+
+
+def parse_ku_watch_request(text: str) -> dict | None:
+    """Plain-words KU watch request, or None if not one.
+
+    Deterministic (works even if the AI model is down):
+    "my result code is 12730 notify pass or fail when publish",
+    "watch my KU result 041103-25", "stop my KU result watch".
+    """
+    raw = str(text or "")
+    n = " ".join(raw.lower().split())
+    if "result" not in n and "symbol" not in n and "ku" not in n:
+        return None
+    if any(w in n for w in ("stop", "cancel", "turn off", "remove")) \
+            and any(w in n for w in ("watch", "notify", "alert", "remind")):
+        return {"action": "off"}
+    if any(w in n for w in ("my watch", "watching my", "watch status")) \
+            and not _KU_WATCH_CODE_RE.search(raw):
+        return {"action": "status"}
+    if not any(w in n for w in _KU_WATCH_WORDS):
+        return None
+    m = _KU_WATCH_CODE_RE.search(raw)
+    if not m:
+        return {"action": "need_code"}
+    try:
+        out = {"action": "on", "query": validate_symbol_query(m.group(1))}
+    except ValueError:
+        return {"action": "need_code"}
+    pm = re.search(r"(?:program(?:me)?|course|faculty)\s*(?:is|:)?\s*"
+                   r"([A-Za-z][A-Za-z .&/-]{1,60})", raw, re.I)
+    if pm:
+        prog = re.split(r"\b(?:notify|tell|alert|when|publish)\b",
+                        pm.group(1), flags=re.I)[0].strip(" ,.")
+        if prog:
+            out["program"] = prog[:80]
+    return out
+
+
+def _watch_matches_for_post(data: dict, post: dict,
+                            program: str = "") -> list[dict]:
+    """Matches in THIS notice only (link match), pass/fail kinds."""
+    if not isinstance(data, dict) or not data.get("ok"):
+        return []
+    link = str(post.get("link") or "")
+    out = []
+    for m in data.get("matches") or []:
+        if not isinstance(m, dict):
+            continue
+        if m.get("status") not in ("pass", "subject-pass", "fail",
+                                   "compartment"):
+            continue
+        if link and str(m.get("link") or "") != link:
+            continue
+        if program:
+            hay = " ".join(str(m.get(k) or "") for k in
+                           ("heading", "notice")).lower()
+            tokens = [t for t in re.findall(r"[a-z]+", program.lower())
+                      if len(t) > 2 and t not in ("engineering",)]
+            if tokens and not any(t in hay for t in tokens):
+                continue
+        out.append(m)
+    return out
+
+
+async def _send_watch_result(bot, watch: dict, post: dict,
+                             matches: list[dict]) -> bool:
+    channel = None
+    getter = getattr(bot, "get_channel", None)
+    if callable(getter):
+        channel = getter(int(watch["channel_id"]))
+    if channel is None:
+        try:
+            channel = await bot.fetch_channel(int(watch["channel_id"]))
+        except Exception:
+            return False
+    if not callable(getattr(channel, "send", None)):
+        return False
+    import discord  # local: ku_exam stays importable in tests
+    body = format_ku_check({"ok": True, "matches": matches})
+    await channel.send(
+        f"<@{int(watch['user_id'])}> 🎓 **Your KU result is "
+        f"published** — symbol/registration `{watch['query']}`:\n"
+        + body,
+        allowed_mentions=discord.AllowedMentions(
+            users=[discord.Object(id=int(watch["user_id"]))],
+            everyone=False, roles=False))
+    return True
+
+
+async def _process_symbol_watches(bot, watches: list[dict],
+                                  new_posts: list[dict], persist,
+                                  fetch_check=None) -> int:
+    """Search each watch in new/pending posts; ping once per post.
+
+    Not-found in a new notice = keep watching silently (other
+    program). Lookup failure = retry that post next polls
+    (max 60 attempts ≈ 30 min), then give up on that post.
+    """
+    if not watches:
+        return 0
+    sent = 0
+    for watch in watches:
+        pending = watch.setdefault("pending_posts", {})
+        for post in new_posts:
+            pid = int(post["id"])
+            if pid in watch["baseline_ids"] or pid in watch["notified_ids"]:
+                continue
+            pending.setdefault(str(pid), {"post": _pending_post(post),
+                                          "attempts": 0})
+        for pid_s in list(pending):
+            pid = int(pid_s)
+            if pid in watch["notified_ids"]:
+                pending.pop(pid_s, None)
+                continue
+            entry = pending[pid_s]
+            post = entry.get("post") or {"id": pid}
+            try:
+                data = await fetch_ku_check(watch["query"],
+                                            fetch=fetch_check)
+            except Exception as exc:
+                entry["attempts"] = int(entry.get("attempts") or 0) + 1
+                log.warning("[ku] symbol-watch lookup failed (%s), "
+                            "attempt %s", type(exc).__name__,
+                            entry["attempts"])
+                if entry["attempts"] >= 60:
+                    pending.pop(pid_s, None)
+                persist()
+                continue
+            matches = _watch_matches_for_post(data, post, watch.get("program") or "")
+            if not matches:
+                # Searched successfully, code not in this notice.
+                pending.pop(pid_s, None)
+                persist()
+                continue
+            try:
+                ok = await _send_watch_result(bot, watch, post, matches)
+            except Exception as exc:
+                ok = False
+                log.warning("[ku] symbol-watch send failed (%s)",
+                            type(exc).__name__)
+            if ok:
+                watch["notified_ids"] = sorted(
+                    set(watch["notified_ids"]) | {pid})[-100:]
+                pending.pop(pid_s, None)
+                sent += 1
+            else:
+                entry["attempts"] = int(entry.get("attempts") or 0) + 1
+                if entry["attempts"] >= 60:
+                    pending.pop(pid_s, None)
+            persist()
+    return sent
+
+
+async def set_symbol_watch(bot, user_id: int, channel_id: int,
+                           query: str | None, action: str = "on",
+                           program: str = "",
+                           fetch=None, fetch_check=None,
+                           state_path: Path = STATE_PATH) -> dict:
+    """On/off/status for one user's personal symbol watch.
+
+    On: baseline existing result ids, search latest results
+    immediately (already published → answer now), otherwise
+    watch future new results. One watch per user+channel;
+    asking again with a new code replaces it.
+    """
+    async with _get_lock(bot):
+        state = _load_state(state_path)
+        if state is None:
+            state = _baseline_state([], symbol_watches=[])
+            state["baselined"] = False
+        watches = state.get("symbol_watches") or []
+        mine = [w for w in watches
+                if w["user_id"] == int(user_id)
+                and w["channel_id"] == int(channel_id)]
+        if action == "status":
+            return {"action": "status", "watches": mine}
+        if action == "off":
+            state["symbol_watches"] = [w for w in watches if w not in mine]
+            _save_state(state, state_path)
+            return {"action": "off", "removed": len(mine)}
+        q = validate_symbol_query(query or "")
+        posts = await _fetch_json_retry(MANUAL_LIST_URL, fetch)
+        baseline = sorted({int(p["id"]) for p in posts
+                           if isinstance(p, dict) and p.get("id")
+                           and is_result(p)})
+        # Immediate search: result may already be published.
+        found = None
+        try:
+            data = await fetch_ku_check(q, fetch=fetch_check)
+            if isinstance(data, dict) and data.get("ok") and data.get("matches"):
+                if program:
+                    keep = [m for m in data["matches"]
+                            if _watch_matches_for_post(
+                                {"ok": True, "matches": [m]},
+                                {"link": m.get("link")}, program)]
+                    data = {**data, "matches": keep}
+                if data.get("matches"):
+                    found = data
+        except Exception as exc:
+            log.warning("[ku] symbol-watch immediate lookup failed (%s)",
+                        type(exc).__name__)
+        watch = {"user_id": int(user_id), "channel_id": int(channel_id),
+                 "query": q, "program": str(program or "")[:80],
+                 "baseline_ids": baseline,
+                 "notified_ids": [], "pending_posts": {},
+                 "created_at": int(time.time())}
+        state["symbol_watches"] = [w for w in watches if w not in mine] + [watch]
+        _save_state(state, state_path)
+        return {"action": "on", "query": q,
+                "program": watch["program"], "found": found,
+                "baseline_ids": baseline}

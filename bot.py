@@ -13,6 +13,7 @@ import health
 import history
 import http_client as hc
 import ku_exam
+import ku_panel
 import barcelona_reminder
 import maintenance
 import notify_manager
@@ -187,6 +188,12 @@ class FootballBot(discord.Client):
         # the message each button sits on, so old buttons keep
         # working after a restart.
         self.add_view(watch.WatchAlertView())
+        # Persistent KU button panel (Check Result / Watch My
+        # Code / My Watch / Turn Alerts On/Off / Choose
+        # Channel / Help): static custom_ids, so the pinned
+        # KU message and test-channel panel buttons keep
+        # working after every restart.
+        self.add_view(ku_panel.KuPanelView())
         # ❌ Remove buttons on watching-list messages are dynamic
         # items (template "panel:remove:<game_id>"): discord.py
         # only dispatches a tap after a restart when the
@@ -349,8 +356,14 @@ async def cmd_help(interaction: discord.Interaction):
         "`/history` — past matches and alerts that were sent"
     ), inline=False)
     embed.add_field(name="🎓 KU exam results", value=(
+        "Tap the **buttons** on the pinned panel in the KU "
+        "channel (Check Result / Watch My Code / My Watch / "
+        "Turn Alerts On/Off / Choose Channel / Help) — no "
+        "commands needed, replies are private\n"
         "`/ku-check` — pick a published result (optional), then "
         "enter your symbol/registration number; reply is private "
+        "(KU + test channels)\n"
+        "`/ku-panel` — show/refresh the KU button panel "
         "(KU + test channels)\n"
         "`/ku-watch <code>` — bot searches every new result and "
         "pings you pass/fail (or `/ask my result code is 12730, "
@@ -789,6 +802,34 @@ async def ku_invite_cmd(interaction: discord.Interaction):
         f"Alerts there: **{'ON' if status['alerts_on'] else 'OFF'}**\n"
         f"Invite link: {status.get('invite_url') or '(missing — re-run /ku-setup)'}",
         ephemeral=True)
+
+
+@bot.tree.command(
+    name="ku-panel",
+    description="Show the KU button panel — check/watch/alerts without commands (KU + test)")
+async def ku_panel_cmd(interaction: discord.Interaction):
+    # Buttons first: anyone in the KU/test channel can pull up
+    # the panel privately; the persistent panels themselves
+    # live on the pinned KU message + test channel message
+    # (ensured on startup, never posted in #general).
+    if not ku_exam.ku_check_allowed(interaction.channel_id):
+        status = ku_exam.ku_private_status()
+        where = (f"<#{status['channel_id']}>" if status["configured"]
+                 else "the private KU channel")
+        await interaction.response.send_message(
+            f"Use the KU buttons in {where} — your reply stays "
+            "private there.", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
+    try:
+        await ku_exam.ensure_panels(bot)
+    except Exception as exc:
+        log.warning("[ku] /ku-panel ensure failed (%s)",
+                    type(exc).__name__)
+    await interaction.followup.send(
+        ku_exam.panel_text(), ephemeral=True,
+        view=ku_panel.KuPanelView(),
+        allowed_mentions=discord.AllowedMentions.none())
 
 
 async def ku_result_autocomplete(

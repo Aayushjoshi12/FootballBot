@@ -42,6 +42,8 @@ INTENTS = (
     "SEARCH_MATCH", "MATCH_DETAILS", "LIVE_MATCHES", "FOLLOW_MATCH",
     "UNFOLLOW_MATCH", "SET_ALERTS", "MATCH_TIMELINE", "TEAM_FIXTURES",
     "HELP", "KU_RESULT_WATCH", "KU_RESULT_WATCH_OFF",
+    "KU_RESULT_CHECK", "KU_RESULT_WATCH_STATUS", "KU_HELP",
+    "KU_ALERTS_ON", "KU_ALERTS_OFF", "KU_ALERTS_STATUS",
 )
 
 # The AI model gets this long to parse one /ask sentence; on timeout the
@@ -141,9 +143,9 @@ def _precheck(text: str) -> dict | None:
 
 
 _AI_PROMPT = """You parse a Discord user's request about a live sports game into STRICT JSON only — no other text, no markdown, no explanation:
-{"intent": "<one of SEARCH_MATCH, MATCH_DETAILS, LIVE_MATCHES, FOLLOW_MATCH, UNFOLLOW_MATCH, SET_ALERTS, MATCH_TIMELINE, TEAM_FIXTURES, HELP, KU_RESULT_WATCH, KU_RESULT_WATCH_OFF>", "game_id": "<digits the user typed, or null>", "team": "<team name the user typed, or null>", "events": ["<event kind>", ...] or null, "detail": "simple|advanced" or null, "channel": "<channel name or id the user typed, or null>", "note": "<one short line>"}
+{"intent": "<one of SEARCH_MATCH, MATCH_DETAILS, LIVE_MATCHES, FOLLOW_MATCH, UNFOLLOW_MATCH, SET_ALERTS, MATCH_TIMELINE, TEAM_FIXTURES, HELP, KU_RESULT_WATCH, KU_RESULT_WATCH_OFF, KU_RESULT_CHECK, KU_RESULT_WATCH_STATUS, KU_HELP, KU_ALERTS_ON, KU_ALERTS_OFF, KU_ALERTS_STATUS>", "game_id": "<digits the user typed, or null>", "team": "<team name the user typed, or null>", "events": ["<event kind>", ...] or null, "detail": "simple|advanced" or null, "channel": "<channel name or id the user typed, or null>", "program": "<KU program the user typed, or null>", "note": "<one short line>"}
 Rules:
-- intent is KU_RESULT_WATCH when the user gives their KU exam symbol/registration code and wants pass/fail notification when the result publishes (put the code exactly as typed in game_id), KU_RESULT_WATCH_OFF when they want to stop that KU result watch, FOLLOW_MATCH when the user wants alerts/updates for a game, UNFOLLOW_MATCH when they want to stop following it, MATCH_DETAILS when they only want to see it now, SEARCH_MATCH when they want to find a game, LIVE_MATCHES when they want to browse what is live, SET_ALERTS when they want to change which alerts they get, MATCH_TIMELINE when they want the goal/card events so far, TEAM_FIXTURES when they ask when a team plays next, HELP when they ask what you can do.
+- intent is KU_RESULT_WATCH when the user gives their KU exam symbol/registration code and wants pass/fail notification when the result publishes (put the code exactly as typed in game_id, and their program in program), KU_RESULT_WATCH_OFF when they want to stop that KU result watch, KU_RESULT_CHECK when they want to check a KU result now (code in game_id), KU_RESULT_WATCH_STATUS when they ask if their KU watch is on, KU_HELP when they ask how KU results work, KU_ALERTS_ON/KU_ALERTS_OFF/KU_ALERTS_STATUS when they want KU result posts turned on/off or listed for a channel (channel name in channel, null for this channel), FOLLOW_MATCH when the user wants alerts/updates for a game, UNFOLLOW_MATCH when they want to stop following it, MATCH_DETAILS when they only want to see it now, SEARCH_MATCH when they want to find a game, LIVE_MATCHES when they want to browse what is live, SET_ALERTS when they want to change which alerts they get, MATCH_TIMELINE when they want the goal/card events so far, TEAM_FIXTURES when they ask when a team plays next, HELP when they ask what you can do.
 - game_id is ONLY digits the user actually typed. Never invent an id — use null and put the team name in "team" instead.
 - "Barcelona" means FC Barcelona only, never "Barcelona II", "Barcelona B" or "Barça Atlètic" — a reserve team is only meant when the user names its suffix.
 - team is the team name as the user typed it, or null.
@@ -228,8 +230,13 @@ async def parse_intent(text: str, model, channels: list[dict] | None = None) -> 
     channel = data.get("channel")
     channel = (str(channel).strip() if channel is not None
                and str(channel).strip() else None)
+    program = data.get("program")
+    program = (str(program).strip()[:80]
+               if isinstance(program, str) and program.strip()
+               else None)
     return {"intent": intent, "game_id": gid, "team": team,
             "events": events, "detail": detail, "channel": channel,
+            "program": program,
             "note": str(data.get("note") or ""), "pick": None,
             "mass": False, "error": ""}
 
@@ -361,10 +368,31 @@ async def _validate_intent(parsed: dict, live_games: list[dict],
         return {"ok": False, "error": "I couldn't tell what you wanted — "
                                       "try 'help' to see what I can do."}
     if intent in ("HELP", "LIVE_MATCHES", "KU_RESULT_WATCH",
-                  "KU_RESULT_WATCH_OFF"):
-        return {"ok": True, "intent": intent, "game_id": None,
+                  "KU_RESULT_WATCH_OFF", "KU_RESULT_CHECK",
+                  "KU_RESULT_WATCH_STATUS", "KU_HELP"):
+        # KU code rides in game_id (validated by the KU
+        # handler, never against the live-games list).
+        return {"ok": True, "intent": intent,
+                "game_id": parsed.get("game_id"),
                 "team": None, "events": None,
                 "detail": parsed.get("detail"), "channel": None,
+                "program": parsed.get("program"),
+                "note": parsed.get("note") or "", "pick": None,
+                "mass": False}
+    if intent in ("KU_ALERTS_ON", "KU_ALERTS_OFF",
+                  "KU_ALERTS_STATUS"):
+        channel = None
+        if parsed.get("channel"):
+            channel = _resolve_channel(parsed["channel"], channels)
+            if channel is None:
+                return {"ok": False,
+                        "error": f"I couldn't find a channel "
+                                 f"called '{parsed['channel']}'. "
+                                 f"Tap Choose Channel on the KU "
+                                 f"panel to pick one instead."}
+        return {"ok": True, "intent": intent, "game_id": None,
+                "team": None, "events": None, "detail": None,
+                "channel": channel, "program": None,
                 "note": parsed.get("note") or "", "pick": None,
                 "mass": False}
     events = parsed.get("events")
@@ -668,8 +696,9 @@ _HELP_TEXT = (
     "• **Timeline** — “show the timeline for the Gambia game”\n"
     "• **Fixtures** — “when do Barcelona play next?”\n"
     "• **Highest scoring** — “show me the highest scoring game live”\n"
-    "• **KU result** — “my result code is 12730, notify me pass "
-    "or fail when it publishes” (KU/test channel)\n"
+    "• **KU result** — tap the buttons on the KU panel, or say "
+    "“check my result 12649” / “my code is 12730, notify me pass "
+    "or fail” / “turn on ku alerts in #project” (KU/test channel)\n"
     "I only know live games from the live scores feed, and I only "
     "have fixtures for Barcelona — I won't guess a game or a fixture."
 )
@@ -792,58 +821,220 @@ async def _send(interaction, content: str, view=None,
             await _channel_send(interaction, part, view=part_view)
 
 
-async def _ku_watch_reply(interaction, req: dict) -> str:
-    """Execute a KU symbol-watch request; ephemeral reply text."""
+def _ku_panel_view(query="", program=""):
+    """Next-step buttons for a KU /ask reply, or None when the
+    panel module is unavailable (reply text still stands)."""
+    try:
+        import ku_panel
+        return ku_panel.KuNextStepsView(query=query,
+                                        program=program)
+    except Exception:
+        return None
+
+
+def _ku_where(interaction) -> str | None:
+    """None when KU actions may run here, else where to go."""
     channel_id = getattr(interaction, "channel_id", None)
-    if not ku_exam.ku_check_allowed(channel_id):
-        status = ku_exam.ku_private_status()
-        where = (f"<#{status['channel_id']}>" if status["configured"]
-                 else "the private KU channel (join via the Discord "
-                      "link in the KU section on aayushlife.live)")
-        return (f"🎓 For your privacy, set your KU result watch in "
-                f"{where} — say it there in plain words, e.g. "
-                f"`/ask my result code is 12730, notify me pass or "
-                f"fail when it publishes` (your own code).")
-    if req.get("action") == "need_code":
-        return ("🎓 I can watch your KU result — tell me your "
-                "**symbol number** (e.g. `12730`) or registration "
-                "number, like: `/ask my result code is 12730, "
-                "notify me pass or fail when it publishes`.")
+    try:
+        if channel_id is not None and ku_exam.ku_check_allowed(
+                int(channel_id)):
+            return None
+    except Exception:
+        pass
+    status = ku_exam.ku_private_status()
+    return (f"<#{status['channel_id']}>" if status["configured"]
+            else "the private KU channel (join via the Discord "
+                 "link in the KU section on aayushlife.live)")
+
+
+async def _ku_reply(interaction, req: dict,
+                    channels: list[dict] | None = None):
+    """Execute one parsed KU request. Returns (text, view);
+    the caller sends it ephemerally. Channel-alert changes
+    are owner/admin only, exactly like /ku-alerts."""
+    action = req.get("action")
+    where = _ku_where(interaction)
+    if where is not None:
+        return (f"🎓 For your privacy, use the KU buttons in "
+                f"{where} — tap **Check Result** or **Watch "
+                f"My Code** there, no commands needed.", None)
+    if action == "help":
+        return ku_exam.help_text(), _ku_panel_view()
+    if action == "need_code":
+        mode = req.get("mode") or "watch"
+        verb = ("check your result" if mode == "check"
+                else "watch your result and ping you pass/fail")
+        return (f"🎓 I can {verb} — tap the button below and "
+                f"type your **symbol number** (e.g. `12730`) "
+                f"or registration number. Or say: `/ask check "
+                f"my result 12649`.",
+                _ku_panel_view(program=req.get("program") or ""))
     bot = getattr(interaction, "client", None)
-    user_id = int(getattr(getattr(interaction, "user", None), "id", 0) or 0)
-    result = await ku_exam.set_symbol_watch(
-        bot, user_id, int(channel_id), req.get("query"),
-        action=req.get("action") or "on",
-        program=req.get("program") or "")
+    user_id = int(getattr(getattr(interaction, "user", None),
+                          "id", 0) or 0)
+    channel_id = int(interaction.channel_id)
+
+    if action == "check":
+        query = req.get("query") or ""
+        if ku_exam.ku_check_rate_limited(bot, user_id):
+            return ("Too many checks — wait a minute and try "
+                    "again.", _ku_panel_view(query=query))
+        try:
+            data = await ku_exam.fetch_ku_check(query)
+        except Exception as exc:  # never log the query
+            log.warning("[assistant] KU check failed (%s)",
+                        type(exc).__name__)
+            return ("⚠️ KU result lookup is unavailable right "
+                    "now. Try the **Check Result** button "
+                    "shortly, or the official notices at "
+                    "https://exam.ku.edu.np/",
+                    _ku_panel_view(query=query))
+        return (ku_exam.format_ku_check(data),
+                _ku_panel_view(query=query,
+                               program=req.get("program") or ""))
+
+    if action in ("alerts_on", "alerts_off", "alerts_status"):
+        if not ku_exam.can_manage_alerts(interaction):
+            return ("🔒 Only the **server owner or an "
+                    "administrator** can choose which channel "
+                    "KU results post in or turn channel alerts "
+                    "on/off.\nFor yourself: tap **Watch My "
+                    "Code** below and I will ping you "
+                    "pass/fail.", _ku_panel_view())
+        target = getattr(interaction, "channel", None)
+        name = req.get("channel_name") or req.get("channel")
+        if name:
+            resolved = _resolve_channel(str(name), channels)
+            if resolved is None:
+                return (f"I couldn't find a channel called "
+                        f"'{name}'. Tap **Choose Channel** on "
+                        f"the KU panel and pick one from the "
+                        f"dropdown instead.", _ku_panel_view())
+            getter = getattr(bot, "get_channel", None)
+            target = getter(int(resolved["id"])) \
+                if callable(getter) else None
+            if target is None and callable(
+                    getattr(bot, "fetch_channel", None)):
+                try:
+                    target = await bot.fetch_channel(
+                        int(resolved["id"]))
+                except Exception:
+                    target = None
+        if target is None or not callable(
+                getattr(target, "send", None)):
+            return ("⚠️ I cannot post in that channel — tap "
+                    "**Choose Channel** on the KU panel and "
+                    "pick another one.", _ku_panel_view())
+        try:
+            if action == "alerts_status":
+                status = await ku_exam.alert_status(
+                    bot, channel=target)
+                labels = ku_exam.describe_enabled(
+                    status["enabled_channels"],
+                    project_channel_id=await
+                    ku_exam.project_channel_id(bot))
+                listing = "\n".join(f"• {label}"
+                                    for label in labels) or \
+                    "• (none — alerts are off everywhere)"
+                state = "ON" if status["channel_enabled"] \
+                    else "OFF"
+                return (f"🎓 KU result alerts are **{state}** "
+                        f"in <#{target.id}>.\nEnabled "
+                        f"channels:\n{listing}",
+                        _ku_panel_view())
+            enabled = action == "alerts_on"
+            result = await ku_exam.set_alerts_enabled(
+                bot, target, enabled=enabled)
+        except Exception as exc:
+            log.warning("[assistant] KU alerts change failed "
+                        "(%s)", type(exc).__name__)
+            return ("⚠️ Could not change KU result alerts "
+                    "right now (KU site unreachable?) — "
+                    "nothing was changed. Try again shortly.",
+                    _ku_panel_view())
+        labels = ku_exam.describe_enabled(
+            result["enabled_channels"],
+            project_channel_id=await ku_exam.project_channel_id(
+                bot))
+        listing = ", ".join(labels) or "none"
+        if enabled:
+            note = ("already on" if not result["changed"] else
+                    "on — only **new** results from now will "
+                    "post there, old results will not be sent")
+            text = (f"✅ KU result alerts {note}: "
+                    f"<#{target.id}>\nEnabled channels: "
+                    f"{listing}")
+        else:
+            note = "already off" if not result["changed"] \
+                else "off"
+            text = (f"🔕 KU result alerts {note}: "
+                    f"<#{target.id}> — no new results will "
+                    f"post there.\nEnabled channels: {listing}")
+        return text, _ku_panel_view()
+
+    # Personal watch on/off/status.
+    watch_action = {"watch_on": "on", "watch_off": "off",
+                    "watch_status": "status"}.get(action)
+    if watch_action is None:
+        return ku_exam.help_text(), _ku_panel_view()
+    try:
+        result = await ku_exam.set_symbol_watch(
+            bot, user_id, channel_id, req.get("query"),
+            action=watch_action,
+            program=req.get("program") or "")
+    except ValueError as exc:
+        return str(exc), _ku_panel_view()
     if result["action"] == "off":
-        return ("🎓 KU result watch **off** — I will not search "
-                "new results for your code or ping you."
-                if result["removed"] else
-                "🎓 You have no KU result watch on in this channel.")
+        return (("🎓 KU result watch **off** — I will not "
+                 "search new results for your code or ping you."
+                 if result["removed"] else
+                 "🎓 You have no KU result watch on in this "
+                 "channel."), _ku_panel_view())
     if result["action"] == "status":
         if not result["watches"]:
-            return "🎓 No KU result watch on for you in this channel."
-        codes = ", ".join(f"`{w['query']}`" for w in result["watches"])
-        return (f"🎓 Watching {codes} — I check every 30 seconds "
-                f"and will mention you here once with pass/fail "
-                f"when a new result contains your code.")
+            return ("🎓 No KU result watch on for you in this "
+                    "channel. Tap **Watch My Code** below to "
+                    "start one.", _ku_panel_view())
+        codes = ", ".join(f"`{w['query']}`"
+                          for w in result["watches"])
+        return (f"🎓 Watching {codes} — I check every 30 "
+                f"seconds and will mention you here once with "
+                f"pass/fail when a new result contains your "
+                f"code.", _ku_panel_view())
     lines = [f"🎓 **Watching your KU result** — code "
              f"`{result['query']}`"
-             + (f" ({result['program']})" if result.get("program") else "")
-             + ".",
-             "I check exam.ku.edu.np **every 30 seconds**. As soon "
-             "as a new result publishes, I search it myself and "
-             "mention you here **once** with **pass/fail** "
-             "(+ failed courses and the official PDF). "
-             "Stop anytime: `/ku-watch off`."]
+             + (f" ({result['program']})"
+                if result.get("program") else "") + ".",
+             "I check exam.ku.edu.np **every 30 seconds**. As "
+             "soon as a new result publishes, I search it "
+             "myself and mention you here **once** with "
+             "**pass/fail** (+ failed courses and the "
+             "official PDF). Tap **My Watch** on the panel "
+             "to stop it."]
     if result.get("found"):
         lines.append("\nAlready found in the latest published "
-                     "result:\n" + ku_exam.format_ku_check(result["found"]))
-        lines.append("Watch stays on for the next new result too.")
+                     "result:\n"
+                     + ku_exam.format_ku_check(result["found"]))
+        lines.append("Watch stays on for the next new result "
+                     "too.")
     else:
-        lines.append("Not in the latest published results yet — "
-                     "that does not mean failed.")
-    return "\n".join(lines)
+        lines.append("Not in the latest published results yet "
+                     "— that does not mean failed.")
+    return "\n".join(lines), _ku_panel_view(
+        query=result["query"],
+        program=result.get("program") or "")
+
+
+async def _ku_watch_reply(interaction, req: dict) -> str:
+    """Back-compat text-only wrapper around _ku_reply."""
+    mapped = {"on": "watch_on", "off": "watch_off",
+              "status": "watch_status"}
+    req = {**req, "action": mapped.get(req.get("action"),
+                                       req.get("action"))}
+    if req["action"] == "need_code":
+        req["mode"] = "watch"
+    text, _view = await _ku_reply(interaction, req)
+    return text
 
 
 async def _handle_ask(interaction, text: str, model,
@@ -852,13 +1043,25 @@ async def _handle_ask(interaction, text: str, model,
     async def _reply(content: str, view=None) -> None:
         await _send(interaction, content, view=view, deferred=deferred)
 
-    # KU result watch in plain words — deterministic first, so
-    # "my result code is 12730, notify me pass or fail when it
-    # publishes" works even if the AI model is down. The AI
-    # prompt also knows KU_RESULT_WATCH for other phrasings.
-    ku_req = ku_exam.parse_ku_watch_request(text)
+    # KU in plain words — deterministic first, so check /
+    # watch / alerts / help phrasings work even if the AI
+    # model is down, and every answer carries buttons so the
+    # next step is a tap, not another command. The AI prompt
+    # also knows the KU intents for other phrasings. In the
+    # KU/test channel, a bare "is my watch on" is KU too.
+    ku_req = ku_exam.parse_ku_request(text)
+    if ku_req is None and _ku_where(interaction) is None:
+        lowered = " ".join(str(text or "").lower().split())
+        if any(w in lowered for w in (
+                "my watch", "is my watch", "stop my watch",
+                "turn off my watch")):
+            ku_req = {"action": "watch_off"} if any(
+                w in lowered for w in ("stop", "turn off")) \
+                else {"action": "watch_status"}
     if ku_req is not None:
-        await _reply(await _ku_watch_reply(interaction, ku_req))
+        reply_text, reply_view = await _ku_reply(
+            interaction, ku_req, channels)
+        await _reply(reply_text, view=reply_view)
         return
 
     try:
@@ -893,12 +1096,40 @@ async def _handle_ask(interaction, text: str, model,
         await _reply(_HELP_TEXT)
         return
 
-    if intent in ("KU_RESULT_WATCH", "KU_RESULT_WATCH_OFF"):
-        req = ({"action": "off"} if intent == "KU_RESULT_WATCH_OFF"
-               else {"action": "on", "query": parsed.get("game_id")})
-        if req["action"] == "on" and not req.get("query"):
-            req = {"action": "need_code"}
-        await _reply(await _ku_watch_reply(interaction, req))
+    if intent.startswith("KU_"):
+        # AI-parsed KU intent (deterministic parse above
+        # already handled the common phrasings). The code the
+        # model extracted is re-validated by the KU handler;
+        # a missing/invalid code becomes a friendly button
+        # prompt, never a guess.
+        action = {
+            "KU_RESULT_WATCH": "watch_on",
+            "KU_RESULT_WATCH_OFF": "watch_off",
+            "KU_RESULT_CHECK": "check",
+            "KU_RESULT_WATCH_STATUS": "watch_status",
+            "KU_HELP": "help",
+            "KU_ALERTS_ON": "alerts_on",
+            "KU_ALERTS_OFF": "alerts_off",
+            "KU_ALERTS_STATUS": "alerts_status",
+        }[intent]
+        req = {"action": action,
+               "query": parsed.get("game_id"),
+               "program": parsed.get("program") or
+               valid.get("program") or "",
+               "channel": (valid.get("channel") or {}).get(
+                   "name") if valid.get("channel") else
+               parsed.get("channel")}
+        if action in ("watch_on", "check") and not req["query"]:
+            # Last chance: pull a code straight from the words.
+            req["query"] = ku_exam._extract_ku_code(text)
+        if action in ("watch_on", "check") and not req["query"]:
+            req = {"action": "need_code",
+                   "mode": "check" if action == "check"
+                   else "watch",
+                   "program": req["program"]}
+        reply_text, reply_view = await _ku_reply(
+            interaction, req, channels)
+        await _reply(reply_text, view=reply_view)
         return
 
     if intent == "LIVE_MATCHES":

@@ -87,6 +87,16 @@ Behaviour:
     asked, with pass/fail + failed courses + official PDF.
     A new result that does not contain the code does not ping
     (it may be another program) and the watch stays on.
+  - Buttons first (ku_panel.py): the pinned instructions in the
+    KU channel and a panel in the test channel carry persistent
+    buttons — Check Result, Watch My Code, My Watch, Turn
+    Alerts On/Off, Choose Channel, Help — so nobody has to
+    remember slash commands. Clicks open a modal (symbol /
+    program), a result-notice dropdown, or a channel picker
+    (owner/admin only for turning channel alerts on/off), and
+    every reply is ephemeral. Slash commands stay as backup.
+    Panels are only ever ensured in the KU channel and the
+    test channel — never #general.
 """
 import asyncio
 import html
@@ -138,6 +148,17 @@ KU_CHANNEL_TOPIC = ("KU exam result alerts — new results post here "
                     "automatically. Use /ku-check with your symbol "
                     "number or registration number.")
 INSTRUCTIONS_MARKER = "🎓 **KU result alerts — how this channel works**"
+PANEL_MARKER = "🎓 **KU results — tap a button**"
+# Persistent button specs (ku_panel.py builds the real view;
+# kept here so the panel shape is testable without discord.py).
+PANEL_BUTTONS = (
+    ("ku:check", "Check Result"),
+    ("ku:watch", "Watch My Code"),
+    ("ku:mywatch", "My Watch"),
+    ("ku:alerts", "Turn Alerts On/Off"),
+    ("ku:choose", "Choose Channel"),
+    ("ku:help", "Help"),
+)
 # Bot permissions the private-channel system needs (guild-level).
 KU_REQUIRED_PERMISSIONS = (
     "manage_roles", "manage_channels", "manage_guild",
@@ -343,7 +364,8 @@ def _normalise_ku_private(raw) -> dict:
         raise ValueError("Invalid KU exam state; refusing to discard it")
     out = {}
     for key in ("guild_id", "role_id", "channel_id",
-                "instructions_message_id"):
+                "instructions_message_id", "panel_message_id",
+                "test_panel_message_id"):
         if raw.get(key) is not None:
             try:
                 out[key] = int(raw[key])
@@ -1091,38 +1113,91 @@ class KuSetupError(Exception):
     """Setup failed; message is safe to show the owner/admin."""
 
 
+def panel_text() -> str:
+    """Short button-panel message (test channel)."""
+    return (
+        f"{PANEL_MARKER}\n"
+        "No commands needed — tap a button below. Replies are "
+        "private, only you see them.\n"
+        "• **Check Result** — pick a published result, enter "
+        "your symbol number, see pass/fail.\n"
+        "• **Watch My Code** — bot searches every new result "
+        "itself and pings you pass/fail once it publishes.\n"
+        "• **My Watch** — see or stop your watch.\n"
+        "• **Turn Alerts On/Off** / **Choose Channel** — pick "
+        "which channel new KU results post in (server "
+        "owner/admin only).\n"
+        "• **Help** — how it all works."
+    )
+
+
+def help_text() -> str:
+    """Ephemeral Help-button / /ask KU help reply."""
+    return (
+        "🎓 **KU results — easy way (buttons)**\n"
+        "Use the buttons on the pinned panel in this channel — "
+        "no commands to remember. Every reply is private.\n"
+        "• **Check Result**: pick a published result from the "
+        "dropdown (or All recent), then type your **symbol "
+        "number** (e.g. `12649`) or registration number "
+        "(e.g. `041103-25`). You get pass/fail + failed "
+        "subjects + the official PDF.\n"
+        "• **Watch My Code**: type your code once. The bot "
+        "checks **every 30 seconds**, searches each new result "
+        "itself, and mentions you **once** with pass/fail when "
+        "your result publishes.\n"
+        "• **My Watch**: see your watch, or turn it off.\n"
+        "• **Turn Alerts On/Off** and **Choose Channel**: "
+        "choose which channel new results post in and turn "
+        "them on/off yourself (server owner/admin only). "
+        "Turning a channel on never sends old results there — "
+        "only new ones from then on.\n"
+        "• \"Not found\" does **not** mean failed — your result "
+        "may not be published yet, or be in another notice. "
+        "Always verify in the official PDF.\n"
+        "Plain words also work: `/ask check my result 12649`, "
+        "`/ask my code is 12730 notify me pass or fail`, "
+        "`/ask stop my ku watch`. Slash commands (`/ku-check`, "
+        "`/ku-watch`, `/ku-alerts`) still work as backup."
+    )
+
+
 def instructions_text() -> str:
     return (
         f"{INSTRUCTIONS_MARKER}\n"
         "Welcome! This is the private KU exam-result channel — "
         "alerts are **already ON** for you.\n"
-        "• The bot checks exam.ku.edu.np **every 30 seconds**. "
+        "👇 **Just tap the buttons below this message** — no "
+        "commands needed, and every reply is private (only you "
+        "see it):\n"
+        "• **Check Result** — pick a published result from the "
+        "dropdown, enter your **symbol number** (examination "
+        "roll no., e.g. `12649`) or **registration number** "
+        "(e.g. `041103-25`), see pass/fail + failed subjects. "
+        "Name search only works where KU prints names (some "
+        "master-level lists); undergraduate PDFs list roll "
+        "numbers, not names.\n"
+        "• **Watch My Code** — enter your code once; the bot "
+        "searches every new result itself and mentions you "
+        "here once with pass/fail when it publishes.\n"
+        "• **My Watch** — see or stop your watch. "
+        "**Help** — how it all works.\n"
+        "• **Turn Alerts On/Off** / **Choose Channel** — pick "
+        "which channel new results post in (server owner/admin "
+        "only).\n"
+        "The bot checks exam.ku.edu.np **every 30 seconds**. "
         "When a new result is published it posts here **once**, "
         "with the official PDF attached, and mentions the "
         "KU Result role so you get a notification.\n"
-        "• Check your own result any time: `/ku-check` with your "
-        "**symbol number** (examination roll no., e.g. `12649`) "
-        "or **registration number** (e.g. `041103-25`). You can "
-        "also pick a specific published result in the `result` "
-        "option first, then enter your symbol. The reply "
-        "is private — only you see it. Name search only works "
-        "where KU prints names (some master-level lists); "
-        "undergraduate PDFs list roll numbers, not names.\n"
-        "• Want **your own** pass/fail ping? Say in plain words: "
-        "`/ask my result code is 12730, notify me pass or fail "
-        "when it publishes` (use your own code), or "
-        "`/ku-watch 12730`. The bot searches every new result "
-        "itself and mentions you here once with pass/fail. "
-        "`/ku-watch off` stops it.\n"
         "• \"Not found\" does **not** mean failed — verify in the "
         "official PDF page the reply links to.\n"
-        "• `/ku-alerts status` shows which channels alerts post "
-        "to (only the server owner/admin can turn them on/off).\n"
         "• Too many notifications? Long-press / right-click this "
         "channel → **Mute Channel**. That only affects you. "
         "You can leave the server any time.\n"
         "• You joined through the KU link, so this is the only "
-        "channel you can see. That is on purpose."
+        "channel you can see. That is on purpose.\n"
+        "Backup commands still work: `/ku-check`, `/ku-watch`, "
+        "`/ku-alerts`, or plain words with `/ask`."
     )
 
 
@@ -1131,12 +1206,11 @@ def welcome_text(member) -> str:
         f"🎓 Welcome <@{member.id}>! KU result alerts are **ON** "
         "for you in this channel — new results post here "
         "automatically (checked every 30 seconds, PDF attached).\n"
-        "Check your result privately with `/ku-check`: pick a "
-        "published result (optional), then enter your symbol "
-        "number or registration number, or tell the bot "
-        "`/ask my result code is <your code>, notify me pass or "
-        "fail when it publishes` and it will search new results "
-        "itself and ping you. "
+        "👇 **Tap a button below** — **Check Result** to see "
+        "your pass/fail privately (backup: `/ku-check`), or "
+        "**Watch My Code** and "
+        "the bot will search new results itself and ping you "
+        "pass/fail when yours publishes. No commands needed. "
         "Full instructions are in the pinned message above. "
         "To stop notifications for yourself, mute this channel "
         "(long-press / right-click → Mute Channel)."
@@ -1326,17 +1400,41 @@ async def _ensure_invite(guild, channel, stored: dict):
             code, True, None)
 
 
+def _panel_view():
+    """Persistent button view, or None when discord.py / the
+    panel module is unavailable (unit-test stubs) — the text
+    still posts, buttons attach on the real bot."""
+    try:
+        import ku_panel
+        return ku_panel.KuPanelView()
+    except Exception:
+        return None
+
+
+async def _edit_with_panel(message, text):
+    view = _panel_view()
+    if view is not None:
+        try:
+            await message.edit(content=text, view=view)
+            return
+        except TypeError:
+            pass  # test fakes without a view kwarg
+    if getattr(message, "content", "") != text:
+        await message.edit(content=text)
+
+
 async def ensure_instructions(bot, channel, stored_message_id=None):
-    """One pinned instructions message, never duplicates:
-    reuse the stored message, else a pinned marker message,
-    else send + pin a new one."""
+    """One pinned instructions message WITH the button panel,
+    never duplicates: reuse the stored message, else a pinned
+    marker message, else send + pin a new one. Re-running (or
+    startup) edits the existing pinned message in place, so
+    deploying buttons never spams a second panel."""
     import discord
     text = instructions_text()
     bot_id = getattr(getattr(bot, "user", None), "id", None)
 
     async def adopt(message, pinned):
-        if getattr(message, "content", "") != text:
-            await message.edit(content=text)
+        await _edit_with_panel(message, text)
         warning = None
         if not pinned:
             try:
@@ -1368,9 +1466,16 @@ async def ensure_instructions(bot, channel, stored_message_id=None):
         if bot_id is not None and author_id != bot_id:
             continue
         return await adopt(message, True)
-    message = await channel.send(
-        text, allowed_mentions=discord.AllowedMentions(
-            everyone=False, roles=False, users=False))
+    send_kwargs = {"allowed_mentions": discord.AllowedMentions(
+        everyone=False, roles=False, users=False)}
+    view = _panel_view()
+    if view is not None:
+        send_kwargs["view"] = view
+    try:
+        message = await channel.send(text, **send_kwargs)
+    except TypeError:
+        send_kwargs.pop("view", None)
+        message = await channel.send(text, **send_kwargs)
     warning = None
     try:
         await message.pin(reason="KU result instructions")
@@ -1379,6 +1484,57 @@ async def ensure_instructions(bot, channel, stored_message_id=None):
                    "(bot needs Manage Messages): "
                    f"{type(exc).__name__}")
     return int(message.id), True, warning
+
+
+async def ensure_ku_panel(bot, channel, stored_message_id=None):
+    """One button-panel message in `channel`, never duplicates.
+
+    Only ever called for the private KU channel and the test
+    channel (callers enforce that; never #general). Reuses the
+    stored message, else a pinned panel/instructions message,
+    else sends one. Returns (message_id, created)."""
+    import discord
+    text = panel_text()
+    bot_id = getattr(getattr(bot, "user", None), "id", None)
+    message = None
+    if stored_message_id:
+        try:
+            message = await channel.fetch_message(
+                int(stored_message_id))
+        except Exception:
+            message = None
+        if message is not None and PANEL_MARKER not in (
+                getattr(message, "content", "") or ""):
+            message = None
+    if message is None:
+        try:
+            pins = await channel.pins()
+        except Exception:
+            pins = []
+        for pinned in pins or []:
+            content = getattr(pinned, "content", "") or ""
+            if PANEL_MARKER not in content:
+                continue
+            author_id = getattr(
+                getattr(pinned, "author", None), "id", None)
+            if bot_id is not None and author_id != bot_id:
+                continue
+            message = pinned
+            break
+    if message is not None:
+        await _edit_with_panel(message, text)
+        return int(message.id), False
+    send_kwargs = {"allowed_mentions": discord.AllowedMentions(
+        everyone=False, roles=False, users=False)}
+    view = _panel_view()
+    if view is not None:
+        send_kwargs["view"] = view
+    try:
+        message = await channel.send(text, **send_kwargs)
+    except TypeError:
+        send_kwargs.pop("view", None)
+        message = await channel.send(text, **send_kwargs)
+    return int(message.id), True
 
 
 async def setup_ku_private(bot, guild, fetch=None,
@@ -1753,11 +1909,21 @@ async def handle_member_join(bot, member,
     key = (int(guild.id), int(member.id))
     if time.monotonic() - recent.get(key, -1e9) > 60:
         try:
-            await channel.send(
-                welcome_text(member),
-                allowed_mentions=discord.AllowedMentions(
-                    everyone=False, roles=False,
-                    users=[discord.Object(id=int(member.id))]))
+            send_kwargs = {"allowed_mentions":
+                           discord.AllowedMentions(
+                               everyone=False, roles=False,
+                               users=[discord.Object(
+                                   id=int(member.id))])}
+            view = _panel_view()
+            if view is not None:
+                send_kwargs["view"] = view
+            try:
+                await channel.send(welcome_text(member),
+                                   **send_kwargs)
+            except TypeError:
+                send_kwargs.pop("view", None)
+                await channel.send(welcome_text(member),
+                                   **send_kwargs)
             recent[key] = time.monotonic()
             welcomed = True
         except Exception as exc:
@@ -1795,10 +1961,71 @@ async def on_channel_create(bot, channel,
         return False
 
 
+async def ensure_panels(bot, state_path: Path = STATE_PATH) -> dict:
+    """Button panels on startup / /ku-panel: pinned instructions
+    in the private KU channel (edited in place) + one panel in
+    the test channel. Those two channels ONLY — never #general
+    or anywhere else. Idempotent: stored message ids are
+    reused, a deleted panel is recreated exactly once."""
+    stored = load_ku_private(state_path)
+    out = {"ku_panel": None, "test_panel": None}
+    # Private KU channel: buttons ride the pinned instructions.
+    if stored.get("channel_id"):
+        channel = None
+        getter = getattr(bot, "get_channel", None)
+        if callable(getter):
+            channel = getter(int(stored["channel_id"]))
+        if channel is None and callable(
+                getattr(bot, "fetch_channel", None)):
+            try:
+                channel = await bot.fetch_channel(
+                    int(stored["channel_id"]))
+            except Exception:
+                channel = None
+        if channel is not None and callable(
+                getattr(channel, "send", None)):
+            try:
+                mid, created, _warning = await ensure_instructions(
+                    bot, channel,
+                    stored.get("instructions_message_id"))
+                if mid != stored.get("instructions_message_id"):
+                    await _store_ku_private(
+                        bot, {"instructions_message_id": mid},
+                        state_path)
+                out["ku_panel"] = {"message_id": mid,
+                                   "created": created}
+            except Exception as exc:
+                log.warning("[ku] KU panel ensure failed (%s)",
+                            type(exc).__name__)
+    # Test channel panel (owner's testing ground).
+    try:
+        test_channel = await _resolve_test_channel(bot)
+    except Exception:
+        test_channel = None
+    if test_channel is not None and int(test_channel.id) == \
+            TEST_CHANNEL_ID and callable(
+                getattr(test_channel, "send", None)):
+        try:
+            mid, created = await ensure_ku_panel(
+                bot, test_channel,
+                stored.get("test_panel_message_id"))
+            if mid != stored.get("test_panel_message_id"):
+                await _store_ku_private(
+                    bot, {"test_panel_message_id": mid}, state_path)
+            out["test_panel"] = {"message_id": mid,
+                                 "created": created}
+        except Exception as exc:
+            log.warning("[ku] test panel ensure failed (%s)",
+                        type(exc).__name__)
+    return out
+
+
 async def on_ready_ku(bot, state_path: Path = STATE_PATH) -> dict:
-    """Startup/reconnect: baseline invite uses and re-hide any
-    channel created while the bot was down. Never creates the
-    role/channel by itself — that is /ku-setup's job."""
+    """Startup/reconnect: baseline invite uses, re-hide any
+    channel created while the bot was down, and make sure the
+    button panels exist (KU pinned message + test channel).
+    Never creates the role/channel by itself — that is
+    /ku-setup's job."""
     cached = await refresh_invite_cache(bot)
     stored = load_ku_private(state_path)
     restricted = None
@@ -1818,7 +2045,9 @@ async def on_ready_ku(bot, state_path: Path = STATE_PATH) -> dict:
                 except Exception as exc:
                     log.error("[ku] startup restriction check "
                               "failed (%s)", type(exc).__name__)
-    return {"invite_cache": cached, "restricted": restricted}
+    panels = await ensure_panels(bot, state_path)
+    return {"invite_cache": cached, "restricted": restricted,
+            "panels": panels}
 
 
 # ── /ku-check: symbol / registration / name lookup ────────────────────────
@@ -1966,6 +2195,24 @@ def ku_notice_choices(notices, current: str = "") -> list[tuple]:
         if len(out) >= 25:
             break
     return out
+
+
+def ku_notice_select_options(notices) -> list[tuple]:
+    """Dropdown options for the Check Result button:
+    (label, value, description) — 'All recent results' first,
+    then up to 24 published notices (Discord select cap: 25).
+    Labels/descriptions are capped at Discord's 100 chars."""
+    options = [("All recent results", "all",
+                "Search every recent published result")]
+    for notice in notices or []:
+        title = notice.get("title") or "KU result"
+        date = notice.get("date") or ""
+        label = (f"{date} — {title}" if date else title)[:100]
+        options.append((label, str(notice["id"]),
+                        (title if date else "Published result")[:100]))
+        if len(options) >= 25:
+            break
+    return options
 
 
 def find_ku_notice(notices, post_id) -> dict | None:
@@ -2130,45 +2377,252 @@ def validate_symbol_query(query: str) -> str:
 
 
 _KU_WATCH_CODE_RE = re.compile(r"\b(\d{3,8}-\d{1,4}|\d{3,10})\b")
-_KU_WATCH_WORDS = ("notify", "tell me", "alert", "watch", "remind",
+_KU_WATCH_WORDS = ("notify", "tell me", "alert me", "watch", "remind",
                    "publish", "pass or fail", "pass/fail", "when it comes",
-                   "when my result", "search it", "check it yourself")
+                   "when my result", "search it", "check it yourself",
+                   "ping me", "message me", "inform me", "let me know")
+# Known KU programs, longest first so "computer engineering"
+# wins over a shorter overlapping name.
+_KU_PROGRAMS = (
+    "electronics and communication engineering",
+    "electrical and electronics engineering",
+    "computer engineering", "civil engineering",
+    "electrical engineering", "electronics engineering",
+    "mechanical engineering", "chemical engineering",
+    "geomatics engineering", "environmental engineering",
+    "architecture", "computer science", "biotechnology",
+    "environmental science", "pharmacy", "nursing", "mbbs",
+    "bds", "physiotherapy", "public health", "bba", "bbs",
+    "law", "education", "fine arts", "music",
+)
+# Words that make a sentence about KU results at all. A bare
+# "result" in a football sentence must not steal it from /ask's
+# sports handling, so sports words veto unless KU is explicit.
+_KU_CONTEXT_WORDS = ("ku", "kathmandu university", "symbol",
+                     "registration number", "exam result",
+                     "my result", "result code", "my code", "pass or fail",
+                     "pass/fail", "did i pass", "am i pass")
+_SPORTS_VETO_WORDS = ("barcelona", "barca", "football", "cricket",
+                      "match", "game", "goal", "live score")
+
+
+def _extract_ku_code(raw: str) -> str | None:
+    """Symbol/registration code from plain words, or None.
+
+    Registration numbers win; a code named after code/symbol/
+    roll/registration wins next; otherwise the first plausible
+    number — but a bare year (1900-2099, e.g. "result 2026")
+    is never taken as a symbol unless the user called it one.
+    """
+    reg = re.search(r"\b(\d{3,8}-\d{1,4})\b", raw)
+    if reg:
+        try:
+            return validate_symbol_query(reg.group(1))
+        except ValueError:
+            pass
+    named = re.search(
+        r"(?:code|symbol|roll(?:\s*(?:no\.?|number))?|"
+        r"registration(?:\s*(?:no\.?|number))?)\s*"
+        r"(?:is|:|=)?\s*(\d{3,10})\b", raw, re.I)
+    if named:
+        try:
+            return validate_symbol_query(named.group(1))
+        except ValueError:
+            pass
+    for m in _KU_WATCH_CODE_RE.finditer(raw):
+        value = m.group(1)
+        if "-" in value:
+            continue
+        if len(value) == 4 and 1900 <= int(value) <= 2099:
+            continue  # a year, not a symbol
+        try:
+            return validate_symbol_query(value)
+        except ValueError:
+            continue
+    return None
+
+
+def _extract_ku_program(raw: str, n: str) -> str:
+    """Program from 'program is X', 'I am in X', or a known
+    KU program name mentioned anywhere. '' when none."""
+    pm = re.search(r"(?:program(?:me)?|course|faculty|stream)\s*"
+                   r"(?:is|:)?\s*([A-Za-z][A-Za-z .&/-]{1,60})",
+                   raw, re.I)
+    if pm:
+        prog = re.split(
+            r"\b(?:notify|tell|alert|when|publish|please|and)\b",
+            pm.group(1), flags=re.I)[0].strip(" ,.")
+        # Only trust it when it looks like a program, not the
+        # rest of the sentence ("course is hard").
+        if prog and any(p in prog.lower() for p in _KU_PROGRAMS):
+            return prog[:80]
+        if prog and len(prog.split()) <= 4 and prog.lower() not in (
+                "hard", "easy", "good", "bad"):
+            return prog[:80]
+    for program in _KU_PROGRAMS:
+        if program in n:
+            return program.title() if program not in (
+                "mbbs", "bds", "bba", "bbs") else program.upper()
+    return ""
+
+
+def _extract_channel_name(raw: str, n: str) -> str | None:
+    """'#project' / 'in project channel' -> 'project';
+    'this channel' / 'here' -> None (current channel)."""
+    m = re.search(r"#([a-z0-9][a-z0-9_-]{0,60})", n)
+    if m:
+        return m.group(1)
+    m = re.search(r"\bin\s+(?:the\s+)?([a-z0-9][a-z0-9_-]{0,60})"
+                  r"\s+channel\b", n)
+    if m and m.group(1) not in ("this", "that", "which", "a"):
+        return m.group(1)
+    return None
+
+
+def parse_ku_request(text: str) -> dict | None:
+    """Plain-words KU request for /ask, or None if not KU.
+
+    Deterministic (works even if the AI model is down) and
+    deliberately wide, because students phrase it many ways:
+      check        "check my result 12649", "did I pass 12649",
+                   "my symbol is 12649, result?"
+      watch_on     "my code is 12730 notify me pass or fail",
+                   "watch my KU result 041103-25 computer eng."
+      watch_off    "stop my ku watch", "don't ping me anymore"
+      watch_status "is my watch on", "what code am I watching"
+      alerts_on/off/status (owner/admin, enforced by caller)
+                   "turn on ku alerts in #project",
+                   "show ku results in this channel",
+                   "stop posting ku results here",
+                   "which channels get ku alerts"
+      help         "ku help", "how do I check my result"
+      need_code    KU intent but no code given (mode says why)
+
+    Football sentences are never stolen: without explicit KU
+    context, sports words veto the parse.
+    """
+    raw = str(text or "")
+    n = " " + " ".join(raw.lower().split()) + " "
+    explicit_ku = any(w in n for w in (
+        " ku ", "kathmandu university", "symbol",
+        "registration number"))
+    has_context = explicit_ku or any(
+        w in n for w in _KU_CONTEXT_WORDS)
+    # "check result 12649" / "result published?" style: result
+    # + a code or pass/fail is KU context on its own.
+    code = _extract_ku_code(raw)
+    if not has_context and "result" in n and (
+            code or "pass" in n or "fail" in n):
+        has_context = True
+    if not has_context and code and any(
+            w in n for w in ("notify me", "ping me", "tell me",
+                             "remind me")):
+        has_context = True
+    if not has_context:
+        return None
+    if not explicit_ku and any(w in n for w in _SPORTS_VETO_WORDS):
+        return None
+    program = _extract_ku_program(raw, n)
+
+    def with_program(out):
+        if program:
+            out["program"] = program
+        return out
+
+    # ── Channel alerts on/off/status (owner/admin) ──
+    alerts_words = ("alerts", "alert", "post", "posting", "show",
+                    "send", "channel")
+    channel_name = _extract_channel_name(raw, n)
+    if ("which channel" in n or "where" in n and "result" in n
+            and ("post" in n or "show" in n or "alert" in n)) \
+            and not code:
+        return {"action": "alerts_status",
+                "channel_name": channel_name}
+    if any(w in n for w in ("turn on", "switch on", "enable",
+                            "start posting", "show ku",
+                            "show result", "post ku",
+                            "post result", "send ku",
+                            "send result", "alerts on")) \
+            and any(w in n for w in alerts_words) \
+            and "watch" not in n and "notify me" not in n \
+            and "ping me" not in n:
+        return {"action": "alerts_on",
+                "channel_name": channel_name}
+    if any(w in n for w in ("turn off", "switch off", "disable",
+                            "stop posting", "stop sending",
+                            "alerts off", "no more result")) \
+            and any(w in n for w in alerts_words) \
+            and "watch" not in n and "ping" not in n \
+            and "notify" not in n:
+        return {"action": "alerts_off",
+                "channel_name": channel_name}
+    if "alert" in n and "status" in n and not code:
+        return {"action": "alerts_status",
+                "channel_name": channel_name}
+
+    # ── Personal watch off / status ──
+    if any(w in n for w in ("stop", "cancel", "turn off",
+                            "remove", "delete", "don't ping",
+                            "dont ping", "no more ping",
+                            "stop watching")) \
+            and any(w in n for w in ("watch", "notify", "alert",
+                                     "remind", "ping")):
+        return {"action": "watch_off"}
+    if any(w in n for w in ("my watch", "watching my",
+                            "watch status", "is my watch",
+                            "is my ku watch", "my watch on",
+                            "am i watching", "code am i watching",
+                            "what am i watching")) and not code:
+        return {"action": "watch_status"}
+
+    # ── Help ──
+    if any(w in n for w in ("help", "how do i", "how to",
+                            "how does", "what can you do")) \
+            and not code:
+        return {"action": "help"}
+
+    # ── Watch on (future ping) vs check now ──
+    wants_watch = any(w in n for w in _KU_WATCH_WORDS) or (
+        "when" in n and ("publish" in n or "come" in n
+                         or "out" in n))
+    if wants_watch:
+        if not code:
+            return with_program({"action": "need_code",
+                                 "mode": "watch"})
+        return with_program({"action": "watch_on", "query": code})
+    wants_check = any(w in n for w in (
+        "check", "did i pass", "am i pass", "passed", "failed",
+        "my result", "result?", "see my", "show my", "find my",
+        "search my", "look up", "lookup"))
+    if wants_check or code:
+        if not code:
+            return with_program({"action": "need_code",
+                                 "mode": "check"})
+        return with_program({"action": "check", "query": code})
+    # KU mentioned, intent unclear: friendly help + buttons
+    # beats a dead-end "I couldn't understand".
+    return {"action": "help"}
 
 
 def parse_ku_watch_request(text: str) -> dict | None:
-    """Plain-words KU watch request, or None if not one.
-
-    Deterministic (works even if the AI model is down):
-    "my result code is 12730 notify pass or fail when publish",
-    "watch my KU result 041103-25", "stop my KU result watch".
-    """
-    raw = str(text or "")
-    n = " ".join(raw.lower().split())
-    if "result" not in n and "symbol" not in n and "ku" not in n:
+    """Back-compat wrapper: only the watch actions, in the
+    original {action: on|off|status|need_code} shape."""
+    req = parse_ku_request(text)
+    if req is None:
         return None
-    if any(w in n for w in ("stop", "cancel", "turn off", "remove")) \
-            and any(w in n for w in ("watch", "notify", "alert", "remind")):
+    action = req.get("action")
+    if action == "watch_on":
+        out = {"action": "on", "query": req["query"]}
+        if req.get("program"):
+            out["program"] = req["program"]
+        return out
+    if action == "watch_off":
         return {"action": "off"}
-    if any(w in n for w in ("my watch", "watching my", "watch status")) \
-            and not _KU_WATCH_CODE_RE.search(raw):
+    if action == "watch_status":
         return {"action": "status"}
-    if not any(w in n for w in _KU_WATCH_WORDS):
-        return None
-    m = _KU_WATCH_CODE_RE.search(raw)
-    if not m:
+    if action == "need_code" and req.get("mode") == "watch":
         return {"action": "need_code"}
-    try:
-        out = {"action": "on", "query": validate_symbol_query(m.group(1))}
-    except ValueError:
-        return {"action": "need_code"}
-    pm = re.search(r"(?:program(?:me)?|course|faculty)\s*(?:is|:)?\s*"
-                   r"([A-Za-z][A-Za-z .&/-]{1,60})", raw, re.I)
-    if pm:
-        prog = re.split(r"\b(?:notify|tell|alert|when|publish)\b",
-                        pm.group(1), flags=re.I)[0].strip(" ,.")
-        if prog:
-            out["program"] = prog[:80]
-    return out
+    return None
 
 
 def _watch_matches_for_post(data: dict, post: dict,

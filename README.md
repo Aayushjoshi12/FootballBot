@@ -27,9 +27,22 @@ cards and other big moments, and answers plain-word questions like
   FC Barcelona match, and live alerts during Barça games.
 - **Watch list** — `/watching` shows everything being watched, with a
   ❌ Remove button for each game.
+- **KU buttons (no commands needed)** — the pinned message in the
+  private KU channel and a panel in the test channel carry
+  persistent buttons: **Check Result** (pick a published result
+  from a dropdown, enter your symbol in a popup), **Watch My
+  Code**, **My Watch**, **Turn Alerts On/Off**, **Choose
+  Channel** (channel-picker dropdown; owner/admin picks which
+  channel results post in and turns it on/off), and **Help**.
+  Every reply is private. Buttons survive bot restarts and are
+  re-ensured on startup (KU + test channels only, never
+  #general). `/ku-panel` shows the panel privately; slash
+  commands below stay as backup. Plain words work too:
+  `/ask check my result 12649`, `/ask my code is 12730 notify
+  me pass or fail`, `/ask turn on ku alerts in #project`.
 - **KU exam results** — new results from exam.ku.edu.np post
   automatically (checked every 30 seconds, PDF attached) to the
-  channels enabled with `/ku-alerts`. By default that is the test
+  channels enabled with the buttons or `/ku-alerts`. By default that is the test
   channel (mentions the server owner) and the `project` channel
   (`@everyone`); other channels tag `@everyone` only if the bot has
   the Mention Everyone permission there. Turning a channel on never
@@ -45,7 +58,7 @@ cards and other big moments, and answers plain-word questions like
   every other channel, so they see only the KU channel and get a
   welcome message. Existing members without the role are
   unaffected; the server owner/admins always see everything.
-  Students check their own result privately with `/ku-check`
+  Students check their own result privately with the **Check Result** button (or `/ku-check`)
   (symbol number, registration number, or name — replies are
   ephemeral and queries are never logged or stored). There is no
   `/ku-join` self-assign command on purpose: taking the role hides
@@ -71,6 +84,7 @@ cards and other big moments, and answers plain-word questions like
 | `/nextbarca` | Barcelona's next match and reminder time |
 | `/health` | Check the bot, the data feeds, and the reminders |
 | `/help` | Show all commands |
+| `/ku-panel` | Show the KU button panel privately (KU + test channels) |
 | `/ku-result` | Check KU exam results now (test channel only) |
 | `/ku-alerts on/off/status [channel]` | Turn automatic KU result posts on/off for a channel, or list enabled channels (server owner/admin only; default channel is the current one) |
 | `/ku-setup` | Create/repair the private KU channel, `KU Result` role, pinned instructions and permanent invite; alerts turn ON there. Reply (with the invite link) is private to you (server owner/admin only; safe to re-run) |

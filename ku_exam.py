@@ -72,6 +72,11 @@ Behaviour:
   - /ku-check (KU + test channels, ephemeral) looks a symbol/
     registration/name up via the minter KU result API; queries
     are never logged or stored, and are rate-limited per user.
+    An optional `result` choice (autocomplete from the API's
+    ?list=1 recent notices, cached 5 min) scopes the check to
+    that one published notice: the bot sends post=<notice id>
+    and also filters the reply to that notice client-side, so
+    it stays correct whether or not the API honours post= yet.
   - Personal symbol watch (/ku-watch or /ask plain words, e.g.
     "my result code is 12730, notify me pass or fail when it
     publishes"): stored per user in this state file (the code
@@ -143,6 +148,8 @@ KU_CHECK_API_URL = "https://minter.balenshah.tech/api/ku-result"
 KU_CHECK_TIMEOUT = 60
 KU_CHECK_RATE_LIMIT = 5        # checks …
 KU_CHECK_RATE_WINDOW = 60      # … per this many seconds, per user
+KU_NOTICE_LIST_POSTS = 20      # recent notices offered as choices
+KU_NOTICE_CACHE_SECONDS = 300  # autocomplete list cache (5 min)
 
 
 class PdfDownloadError(Exception):
@@ -1095,7 +1102,9 @@ def instructions_text() -> str:
         "KU Result role so you get a notification.\n"
         "• Check your own result any time: `/ku-check` with your "
         "**symbol number** (examination roll no., e.g. `12649`) "
-        "or **registration number** (e.g. `041103-25`). The reply "
+        "or **registration number** (e.g. `041103-25`). You can "
+        "also pick a specific published result in the `result` "
+        "option first, then enter your symbol. The reply "
         "is private — only you see it. Name search only works "
         "where KU prints names (some master-level lists); "
         "undergraduate PDFs list roll numbers, not names.\n"
@@ -1122,8 +1131,9 @@ def welcome_text(member) -> str:
         f"🎓 Welcome <@{member.id}>! KU result alerts are **ON** "
         "for you in this channel — new results post here "
         "automatically (checked every 30 seconds, PDF attached).\n"
-        "Check your result privately with `/ku-check` + your "
-        "symbol number or registration number, or tell the bot "
+        "Check your result privately with `/ku-check`: pick a "
+        "published result (optional), then enter your symbol "
+        "number or registration number, or tell the bot "
         "`/ask my result code is <your code>, notify me pass or "
         "fail when it publishes` and it will search new results "
         "itself and ping you. "
@@ -1856,17 +1866,128 @@ def _fetch_ku_check_json(url: str):
             "utf-8", "replace"))
 
 
-async def fetch_ku_check(query: str, fetch=None) -> dict:
-    query = validate_ku_query(query)
-    base = os.getenv("KU_RESULT_API_URL", "").strip() \
+def _ku_api_base() -> str:
+    return os.getenv("KU_RESULT_API_URL", "").strip() \
         or KU_CHECK_API_URL
+
+
+def validate_ku_post_id(value) -> int | None:
+    """Chosen-notice id from autocomplete (None = all recent)."""
+    if value is None or str(value).strip() == "":
+        return None
+    text = str(value).strip()
+    if not text.isdigit() or not (0 < int(text) < 2**31):
+        raise ValueError("Pick a result from the list shown in "
+                         "the `result` option, or leave it empty "
+                         "to search all recent results.")
+    return int(text)
+
+
+async def fetch_ku_check(query: str, fetch=None,
+                         post_id=None) -> dict:
+    query = validate_ku_query(query)
+    post_id = validate_ku_post_id(post_id)
+    base = _ku_api_base()
     url = base + ("&" if "?" in base else "?") \
         + "q=" + urllib.parse.quote(query)
+    if post_id is not None:
+        # Scoped to the chosen notice. post=<id> is the param the
+        # minter is expected to honour; posts= widens the scan so
+        # an older chosen notice is still reached if it does not.
+        # Either way format_ku_check filters to the chosen notice.
+        url += f"&post={post_id}&posts=30"
     fetch = fetch or (lambda u: asyncio.to_thread(_fetch_ku_check_json, u))
     data = await fetch(url)
     if not isinstance(data, dict):
         raise ValueError("KU result lookup returned no data")
     return data
+
+
+_ku_notice_cache = {"at": 0.0, "notices": []}
+
+
+def _normalise_ku_notices(data) -> list[dict]:
+    notices = []
+    for item in (data.get("notices") or []) if isinstance(
+            data, dict) else []:
+        if not isinstance(item, dict):
+            continue
+        try:
+            nid = int(item.get("id"))
+        except (TypeError, ValueError):
+            continue
+        notices.append({
+            "id": nid,
+            "title": " ".join(str(item.get("title") or "").split()),
+            "date": str(item.get("date") or "")[:10],
+            "link": item.get("link"),
+            "pdfs": [u for u in (item.get("pdfs") or [])
+                     if isinstance(u, str)],
+        })
+    return notices
+
+
+async def fetch_ku_notices(fetch=None, now=None) -> list[dict]:
+    """Recent published result notices for autocomplete.
+
+    Cached ~5 min; on API failure returns the stale cache (or
+    []) — autocomplete must never crash the command."""
+    now = time.monotonic() if now is None else now
+    if _ku_notice_cache["notices"] and \
+            now - _ku_notice_cache["at"] < KU_NOTICE_CACHE_SECONDS:
+        return list(_ku_notice_cache["notices"])
+    base = _ku_api_base()
+    url = base + ("&" if "?" in base else "?") \
+        + f"list=1&posts={KU_NOTICE_LIST_POSTS}"
+    fetch = fetch or (lambda u: asyncio.to_thread(_fetch_ku_check_json, u))
+    try:
+        notices = _normalise_ku_notices(await fetch(url))
+    except Exception:
+        return list(_ku_notice_cache["notices"])
+    if notices:
+        _ku_notice_cache.update(at=now, notices=notices)
+    return list(notices or _ku_notice_cache["notices"])
+
+
+def ku_notice_choices(notices, current: str = "") -> list[tuple]:
+    """Autocomplete (name, value) pairs: 'date — title', value=id.
+
+    Discord caps choice names at 100 chars and lists at 25."""
+    needle = " ".join(str(current or "").split()).lower()
+    out = []
+    for notice in notices or []:
+        title = notice.get("title") or "KU result"
+        date = notice.get("date") or ""
+        name = (f"{date} — {title}" if date else title)[:100]
+        if needle and needle not in name.lower() \
+                and needle != str(notice.get("id")):
+            continue
+        out.append((name, str(notice["id"])))
+        if len(out) >= 25:
+            break
+    return out
+
+
+def find_ku_notice(notices, post_id) -> dict | None:
+    post_id = validate_ku_post_id(post_id)
+    if post_id is None:
+        return None
+    return next((n for n in notices or []
+                 if n.get("id") == post_id), None)
+
+
+def _match_in_notice(match: dict, notice: dict) -> bool:
+    for key in ("noticeId", "postId", "post_id", "notice_id"):
+        if match.get(key) is not None:
+            try:
+                return int(match[key]) == int(notice["id"])
+            except (TypeError, ValueError):
+                return False
+    if notice.get("link") and match.get("link"):
+        return str(match["link"]) == str(notice["link"])
+    return bool(notice.get("title")) and \
+        str(match.get("notice") or "") == notice["title"] and \
+        str(match.get("date") or "")[:10] == (notice.get("date") or "")
 
 
 def _md_escape(text) -> str:
@@ -1891,8 +2012,12 @@ _KU_STATUS_LABELS = {
 }
 
 
-def format_ku_check(data: dict) -> str:
-    """Student-facing /ku-check reply (ephemeral in bot.py)."""
+def format_ku_check(data: dict, notice: dict | None = None) -> str:
+    """Student-facing /ku-check reply (ephemeral in bot.py).
+
+    With `notice` (the result the student chose), only matches
+    from that notice count — the API may ignore post= and scan
+    all recent notices, so filtering happens here too."""
     if not isinstance(data, dict) or not data.get("ok"):
         return ("⚠️ KU result lookup is unavailable right now. "
                 "Try again shortly, check the KU section on "
@@ -1900,7 +2025,34 @@ def format_ku_check(data: dict) -> str:
                 "https://exam.ku.edu.np/")
     matches = [m for m in (data.get("matches") or [])
                if isinstance(m, dict)]
+    if notice:
+        matches = [m for m in matches
+                   if _match_in_notice(m, notice)]
     scanned = data.get("scannedNotices")
+    chosen = ""
+    if notice:
+        chosen = "🎓 Chosen result: " + _md_escape(
+            notice.get("title") or "KU result") + (
+            f" — {notice['date']}" if notice.get("date") else "")
+    if not matches and notice:
+        lines = [chosen, "",
+                 "🔎 **Not found in this chosen result.**"]
+        lines.append("That does **not** mean failed — your symbol/"
+                     "registration number is not in this notice. "
+                     "It may be in another result (leave `result` "
+                     "empty to search all recent), not published "
+                     "yet, or the number may differ.")
+        if data.get("type") == "name":
+            lines.append("Undergraduate result PDFs list symbol "
+                         "numbers, not names — search by symbol "
+                         "number or registration number instead.")
+        for pdf in (notice.get("pdfs") or [])[:3]:
+            if _safe_ku_link(pdf):
+                lines.append(f"📄 Official PDF: {pdf}")
+        link = _safe_ku_link(notice.get("link"))
+        if link:
+            lines.append(f"🔗 Notice: {link}")
+        return "\n".join(lines)[:1900]
     if not matches:
         lines = ["🔎 **Not found** in the latest KU result "
                  "notices scanned"
@@ -1916,7 +2068,7 @@ def format_ku_check(data: dict) -> str:
                          "number or registration number instead.")
         lines.append("Official notices: https://exam.ku.edu.np/")
         return "\n".join(lines)[:1900]
-    lines = []
+    lines = [chosen, ""] if chosen else []
     for match in matches[:5]:
         lines.append(_KU_STATUS_LABELS.get(
             str(match.get("status")), "🔎 Found in a result notice"))
@@ -1937,7 +2089,9 @@ def format_ku_check(data: dict) -> str:
             lines.append(" • ".join(details))
         courses = [str(c) for c in (match.get("courses") or [])][:12]
         if courses:
-            lines.append("Courses: " + ", ".join(courses))
+            label = ("Failed subjects" if str(match.get("status"))
+                     in ("fail", "compartment") else "Courses")
+            lines.append(f"{label}: " + ", ".join(courses))
         if match.get("line"):
             lines.append(_md_escape(match["line"]))
         if match.get("conflict"):

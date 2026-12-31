@@ -349,8 +349,9 @@ async def cmd_help(interaction: discord.Interaction):
         "`/history` — past matches and alerts that were sent"
     ), inline=False)
     embed.add_field(name="🎓 KU exam results", value=(
-        "`/ku-check <symbol/registration/name>` — check your KU "
-        "result privately (KU + test channels)\n"
+        "`/ku-check` — pick a published result (optional), then "
+        "enter your symbol/registration number; reply is private "
+        "(KU + test channels)\n"
         "`/ku-watch <code>` — bot searches every new result and "
         "pings you pass/fail (or `/ask my result code is 12730, "
         "notify me pass or fail when it publishes`)\n"
@@ -790,12 +791,28 @@ async def ku_invite_cmd(interaction: discord.Interaction):
         ephemeral=True)
 
 
+async def ku_result_autocomplete(
+        interaction: discord.Interaction, current: str):
+    """Recent published KU results to pick from (KU + test only).
+
+    Notice titles/dates are public; no symbol is involved here."""
+    if not ku_exam.ku_check_allowed(interaction.channel_id):
+        return []
+    notices = await ku_exam.fetch_ku_notices()
+    return [app_commands.Choice(name=name, value=value)
+            for name, value in ku_exam.ku_notice_choices(
+                notices, current)]
+
+
 @bot.tree.command(
     name="ku-check",
-    description="Check your KU result by symbol number, registration number, or name")
+    description="Check your KU result: pick a published result (optional), then enter your symbol number")
 @app_commands.describe(
+    result="Optional: choose which published result to search (start typing to see recent results)",
     query="Symbol number (e.g. 12649), registration number (e.g. 041103-25), or name")
-async def ku_check_cmd(interaction: discord.Interaction, query: str):
+@app_commands.autocomplete(result=ku_result_autocomplete)
+async def ku_check_cmd(interaction: discord.Interaction,
+                       result: str | None = None, query: str = ""):
     # KU + test channels only, ephemeral reply: a student's
     # symbol/registration number is never posted publicly, and
     # the query is never logged or stored.
@@ -809,10 +826,25 @@ async def ku_check_cmd(interaction: discord.Interaction, query: str):
         return
     try:
         query = ku_exam.validate_ku_query(query)
+        post_id = ku_exam.validate_ku_post_id(result)
     except ValueError as exc:
         await interaction.response.send_message(str(exc),
                                                 ephemeral=True)
         return
+    notice = None
+    if post_id is not None:
+        # Resolve the chosen notice before searching, so the
+        # reply can be scoped to it even if the API ignores
+        # post=. An unresolvable choice is never guessed at.
+        notice = ku_exam.find_ku_notice(
+            await ku_exam.fetch_ku_notices(), post_id)
+        if notice is None:
+            await interaction.response.send_message(
+                "That result is not in the recent list any more "
+                "— run `/ku-check` again and pick a result from "
+                "the choices shown, or leave `result` empty to "
+                "search all recent results.", ephemeral=True)
+            return
     if ku_exam.ku_check_rate_limited(bot, interaction.user.id):
         await interaction.response.send_message(
             "Too many checks — wait a minute and try again.",
@@ -820,7 +852,8 @@ async def ku_check_cmd(interaction: discord.Interaction, query: str):
         return
     await interaction.response.defer(ephemeral=True)
     try:
-        data = await ku_exam.fetch_ku_check(query)
+        data = await ku_exam.fetch_ku_check(query,
+                                            post_id=post_id)
     except Exception as exc:  # never log the query itself
         log.warning("[ku] /ku-check lookup failed (%s)",
                     type(exc).__name__)
@@ -831,7 +864,8 @@ async def ku_check_cmd(interaction: discord.Interaction, query: str):
             "https://exam.ku.edu.np/", ephemeral=True)
         return
     await interaction.followup.send(
-        ku_exam.format_ku_check(data), ephemeral=True,
+        ku_exam.format_ku_check(data, notice=notice),
+        ephemeral=True,
         allowed_mentions=discord.AllowedMentions.none())
 
 

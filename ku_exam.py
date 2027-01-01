@@ -2241,6 +2241,23 @@ def _md_escape(text) -> str:
     return re.sub(r"([\\`*_~|])", r"\\\1", str(text or ""))[:300]
 
 
+def _clean_heading(text) -> str:
+    """Never show garbled OCR sentences to students."""
+    text = str(text or "").strip()
+    if re.search(r"\b\w*[bcdfghjklmnpqrstvwxz]{4,}\w*\b",
+                 re.sub(r"B\.?(E|Sc|Tech)\.?", "", text, flags=re.I)):
+        school = re.search(r"School of (Science|Engineering|Management|"
+                           r"Arts|Education|Law|Medical Sciences)",
+                           text, re.I)
+        degree = re.search(r"(Bachelor|Master) of (Science|Engineering|"
+                           r"Business Administration|Arts|Education|Law|"
+                           r"Technology|Pharmacy|Architecture)"
+                           r"(\s*\([^)]*\))?", text, re.I)
+        parts = [p.group(0) for p in (school, degree) if p]
+        return " — ".join(parts)
+    return text
+
+
 def _safe_ku_link(url) -> str | None:
     url = str(url or "")
     return url if url.startswith("https://exam.ku.edu.np/") else None
@@ -2325,8 +2342,8 @@ def format_ku_check(data: dict, notice: dict | None = None) -> str:
         date = str(match.get("date") or "")[:10]
         if notice:
             lines.append(f"🎓 {notice}" + (f" — {date}" if date else ""))
-        if match.get("heading"):
-            lines.append(_md_escape(match["heading"]))
+        if match.get("heading") and _clean_heading(match["heading"]):
+            lines.append(_md_escape(_clean_heading(match["heading"])))
         details = []
         if match.get("roll"):
             details.append(f"Symbol: {match['roll']}")

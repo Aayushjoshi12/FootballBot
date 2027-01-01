@@ -143,9 +143,9 @@ def _precheck(text: str) -> dict | None:
 
 
 _AI_PROMPT = """You parse a Discord user's request about a live sports game into STRICT JSON only — no other text, no markdown, no explanation:
-{"intent": "<one of SEARCH_MATCH, MATCH_DETAILS, LIVE_MATCHES, FOLLOW_MATCH, UNFOLLOW_MATCH, SET_ALERTS, MATCH_TIMELINE, TEAM_FIXTURES, HELP, KU_RESULT_WATCH, KU_RESULT_WATCH_OFF, KU_RESULT_CHECK, KU_RESULT_WATCH_STATUS, KU_HELP, KU_ALERTS_ON, KU_ALERTS_OFF, KU_ALERTS_STATUS>", "game_id": "<digits the user typed, or null>", "team": "<team name the user typed, or null>", "events": ["<event kind>", ...] or null, "detail": "simple|advanced" or null, "channel": "<channel name or id the user typed, or null>", "program": "<KU program the user typed, or null>", "note": "<one short line>"}
+{"intent": "<one of SEARCH_MATCH, MATCH_DETAILS, LIVE_MATCHES, FOLLOW_MATCH, UNFOLLOW_MATCH, SET_ALERTS, MATCH_TIMELINE, TEAM_FIXTURES, HELP, KU_RESULT_WATCH, KU_RESULT_WATCH_OFF, KU_RESULT_CHECK, KU_RESULT_WATCH_STATUS, KU_HELP, KU_ALERTS_ON, KU_ALERTS_OFF, KU_ALERTS_STATUS>", "game_id": "<digits the user typed, or null>", "team": "<team name the user typed, or null>", "events": ["<event kind>", ...] or null, "detail": "simple|advanced" or null, "channel": "<channel name or id the user typed, or null>", "program": "<KU program the user typed, or null>", "date": "<KU result publication date as typed e.g. 23 Dec, or null>", "notice": "<KU notice/program words e.g. undergraduate BE SoS SoE, or null>", "note": "<one short line>"}
 Rules:
-- intent is KU_RESULT_WATCH when the user gives their KU exam symbol/registration code and wants pass/fail notification when the result publishes (put the code exactly as typed in game_id, and their program in program), KU_RESULT_WATCH_OFF when they want to stop that KU result watch, KU_RESULT_CHECK when they want to check a KU result now (code in game_id), KU_RESULT_WATCH_STATUS when they ask if their KU watch is on, KU_HELP when they ask how KU results work, KU_ALERTS_ON/KU_ALERTS_OFF/KU_ALERTS_STATUS when they want KU result posts turned on/off or listed for a channel (channel name in channel, null for this channel), FOLLOW_MATCH when the user wants alerts/updates for a game, UNFOLLOW_MATCH when they want to stop following it, MATCH_DETAILS when they only want to see it now, SEARCH_MATCH when they want to find a game, LIVE_MATCHES when they want to browse what is live, SET_ALERTS when they want to change which alerts they get, MATCH_TIMELINE when they want the goal/card events so far, TEAM_FIXTURES when they ask when a team plays next, HELP when they ask what you can do.
+- intent is KU_RESULT_WATCH when the user gives their KU exam symbol/registration code and wants pass/fail notification when the result publishes (put the code exactly as typed in game_id, and their program in program), KU_RESULT_WATCH_OFF when they want to stop that KU result watch, KU_RESULT_CHECK when they want to check/see a KU result now, including only a publication date or notice/program like undergraduate BE SoS SoE with no code (code in game_id if typed, date in date, notice words in notice), KU_RESULT_WATCH_STATUS when they ask if their KU watch is on, KU_HELP when they ask how KU results work, KU_ALERTS_ON/KU_ALERTS_OFF/KU_ALERTS_STATUS when they want KU result posts turned on/off or listed for a channel (channel name in channel, null for this channel), FOLLOW_MATCH when the user wants alerts/updates for a game, UNFOLLOW_MATCH when they want to stop following it, MATCH_DETAILS when they only want to see it now, SEARCH_MATCH when they want to find a game, LIVE_MATCHES when they want to browse what is live, SET_ALERTS when they want to change which alerts they get, MATCH_TIMELINE when they want the goal/card events so far, TEAM_FIXTURES when they ask when a team plays next, HELP when they ask what you can do.
 - game_id is ONLY digits the user actually typed. Never invent an id — use null and put the team name in "team" instead.
 - "Barcelona" means FC Barcelona only, never "Barcelona II", "Barcelona B" or "Barça Atlètic" — a reserve team is only meant when the user names its suffix.
 - team is the team name as the user typed it, or null.
@@ -234,9 +234,11 @@ async def parse_intent(text: str, model, channels: list[dict] | None = None) -> 
     program = (str(program).strip()[:80]
                if isinstance(program, str) and program.strip()
                else None)
+    scope = ku_exam.extract_ku_scope(
+        f"{data.get('date') or ''} {data.get('notice') or ''} {program or ''}")
     return {"intent": intent, "game_id": gid, "team": team,
             "events": events, "detail": detail, "channel": channel,
-            "program": program,
+            "program": program, "scope": scope,
             "note": str(data.get("note") or ""), "pick": None,
             "mass": False, "error": ""}
 
@@ -376,7 +378,7 @@ async def _validate_intent(parsed: dict, live_games: list[dict],
                 "game_id": parsed.get("game_id"),
                 "team": None, "events": None,
                 "detail": parsed.get("detail"), "channel": None,
-                "program": parsed.get("program"),
+                "program": parsed.get("program"), "scope": parsed.get("scope"),
                 "note": parsed.get("note") or "", "pick": None,
                 "mass": False}
     if intent in ("KU_ALERTS_ON", "KU_ALERTS_OFF",
@@ -860,6 +862,10 @@ async def _ku_reply(interaction, req: dict,
                 f"My Code** there, no commands needed.", None)
     if action == "help":
         return ku_exam.help_text(), _ku_panel_view()
+    if action == "need_code" and (req.get("scope") or {}).get("date") or \
+            action == "need_code" and (req.get("scope") or {}).get("keywords"):
+        req = {**req, "action": "check", "query": ""}
+        action = "check"
     if action == "need_code":
         mode = req.get("mode") or "watch"
         verb = ("check your result" if mode == "check"
@@ -880,7 +886,24 @@ async def _ku_reply(interaction, req: dict,
             return ("Too many checks — wait a minute and try "
                     "again.", _ku_panel_view(query=query))
         try:
-            data = await ku_exam.fetch_ku_check(query)
+            notice = None
+            scope = req.get("scope") or {}
+            if scope.get("date") or scope.get("keywords"):
+                notice = ku_exam.resolve_ku_notice(
+                    await ku_exam.fetch_ku_notices(), scope)
+            if not query:
+                if notice:
+                    return (f"🎓 Found that result: **{notice.get('date')} — "
+                            f"{notice.get('title')}**\nTap **Check Result** "
+                            f"below and type your symbol number — I will "
+                            f"check only this result.", _ku_panel_view())
+                return ("🎓 I could not find a published result matching "
+                        "that date/program yet. Tap **Watch My Code** and "
+                        "I will ping you pass/fail when it publishes, or "
+                        "tap **Check Result** to search all recent results.",
+                        _ku_panel_view())
+            data = await ku_exam.fetch_ku_check(
+                query, post_id=notice["id"] if notice else None)
         except Exception as exc:  # never log the query
             log.warning("[assistant] KU check failed (%s)",
                         type(exc).__name__)
@@ -889,7 +912,7 @@ async def _ku_reply(interaction, req: dict,
                     "shortly, or the official notices at "
                     "https://exam.ku.edu.np/",
                     _ku_panel_view(query=query))
-        return (ku_exam.format_ku_check(data),
+        return (ku_exam.format_ku_check(data, notice=notice),
                 _ku_panel_view(query=query,
                                program=req.get("program") or ""))
 
@@ -1116,6 +1139,7 @@ async def _handle_ask(interaction, text: str, model,
                "query": parsed.get("game_id"),
                "program": parsed.get("program") or
                valid.get("program") or "",
+               "scope": valid.get("scope") or parsed.get("scope"),
                "channel": (valid.get("channel") or {}).get(
                    "name") if valid.get("channel") else
                parsed.get("channel")}

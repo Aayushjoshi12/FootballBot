@@ -2384,7 +2384,7 @@ def validate_symbol_query(query: str) -> str:
 
 _KU_WATCH_CODE_RE = re.compile(r"\b(\d{3,8}-\d{1,4}|\d{3,10})\b")
 _KU_WATCH_WORDS = ("notify", "tell me", "alert me", "watch", "remind",
-                   "publish", "pass or fail", "pass/fail", "when it comes",
+                   "when it publishes", "when published", "pass or fail", "pass/fail", "when it comes",
                    "when my result", "search it", "check it yourself",
                    "ping me", "message me", "inform me", "let me know")
 # Known KU programs, longest first so "computer engineering"
@@ -2485,6 +2485,53 @@ def _extract_channel_name(raw: str, n: str) -> str | None:
     return None
 
 
+_MONTHS={m:i+1 for i,m in enumerate(["january","february","march","april","may","june","july","august","september","october","november","december"])}
+_MONTHS.update({m[:3]:v for m,v in list(_MONTHS.items())}); _MONTHS["sept"]=9
+_NOTICE_KEYWORDS=("undergraduate","graduate","b.e.","be","b.sc.","bsc","b.tech","bit","sos","soe","school of science","school of engineering","school of management","som","re-totaling","retotaling","re-evaluation","reevaluation","bam","bba","mbbs","nursing","pharmacy","end semester","first year","second year","third year","fourth year","first semester","second semester")
+def extract_ku_scope(raw):
+    """Date + notice keywords from plain words. {'date':'2026-12-23'|None,'keywords':[...]}"""
+    n=" "+" ".join(str(raw or "").lower().split())+" "
+    date=None
+    m=re.search(r"\b(20\d{2})-(\d{1,2})-(\d{1,2})\b",n)
+    if m: date=f"{m.group(1)}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
+    if not date:
+        m=re.search(r"\b(\d{1,2})(?:st|nd|rd|th)?\s+(january|february|march|april|may|june|july|august|september|sept|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|oct|nov|dec)\b(?:\s+(20\d{2}))?",n)
+        if m: date=f"{m.group(3) or ''}-{_MONTHS[m.group(2)]:02d}-{int(m.group(1)):02d}".lstrip("-")
+    if not date:
+        m=re.search(r"\b(january|february|march|april|may|june|july|august|september|sept|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|oct|nov|dec)\s+(\d{1,2})(?:st|nd|rd|th)?\b(?:,?\s+(20\d{2}))?",n)
+        if m: date=f"{m.group(3) or ''}-{_MONTHS[m.group(1)]:02d}-{int(m.group(2)):02d}".lstrip("-")
+    # normalise BE/BSc forms for keyword match
+    nn=n.replace("b.e","be").replace("b.sc","bsc").replace("b.tech","btech")
+    kws=[]
+    for k in _NOTICE_KEYWORDS:
+        kk=k.replace(".","")
+        if f" {kk} " in nn or f" {kk}," in nn: kws.append(k)
+    if "undergraduate" in kws and "graduate" in kws: kws.remove("graduate")
+    return {"date":date,"keywords":kws}
+def resolve_ku_notice(notices, scope):
+    """Best notice matching date (exact/month-day) + title keywords, or None."""
+    if not scope or not notices: return None
+    date=scope.get("date"); kws=scope.get("keywords") or []
+    if not date and not kws: return None
+    best=None; best_score=0
+    for notice in notices:
+        title=" "+str(notice.get("title") or "").lower().replace(".","")+" "
+        score=0
+        nd=str(notice.get("date") or "")[:10]
+        if date:
+            if nd==date: score+=10
+            elif len(date)==5 and nd[5:]==date: score+=10
+            else: continue
+        for k in kws:
+            kk=k.replace(".","")
+            if kk in title: score+=3
+            elif kk=="be" and "b e" in title: score+=3
+            elif kk in ("sos","soe") and kk in title.replace("&"," "): score+=3
+        if kws and score<=(10 if date else 0): continue
+        if score>best_score: best,best_score=notice,score
+    return best
+
+
 def parse_ku_request(text: str) -> dict | None:
     """Plain-words KU request for /ask, or None if not KU.
 
@@ -2516,7 +2563,12 @@ def parse_ku_request(text: str) -> dict | None:
         w in n for w in _KU_CONTEXT_WORDS)
     # "check result 12649" / "result published?" style: result
     # + a code or pass/fail is KU context on its own.
-    code = _extract_ku_code(raw)
+    scope = extract_ku_scope(raw)
+    _raw_nodate = re.sub(r"\b\d{1,2}(?:st|nd|rd|th)?\s+(?:january|february|march|april|may|june|july|august|september|sept|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|oct|nov|dec)(?:\s+20\d{2})?\b"," ",raw,flags=re.I)
+    _raw_nodate = re.sub(r"\b(?:january|february|march|april|may|june|july|august|september|sept|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|oct|nov|dec)\s+\d{1,2}(?:st|nd|rd|th)?(?:,?\s+20\d{2})?\b"," ",_raw_nodate,flags=re.I)
+    code = _extract_ku_code(_raw_nodate)
+    if scope.get("date") or scope.get("keywords"):
+        if "result" in n or "published" in n or code: has_context=True
     if not has_context and "result" in n and (
             code or "pass" in n or "fail" in n):
         has_context = True
@@ -2533,6 +2585,8 @@ def parse_ku_request(text: str) -> dict | None:
     def with_program(out):
         if program:
             out["program"] = program
+        if scope.get("date") or scope.get("keywords"):
+            out["scope"] = scope
         return out
 
     # ── Channel alerts on/off/status (owner/admin) ──
@@ -2599,7 +2653,8 @@ def parse_ku_request(text: str) -> dict | None:
     wants_check = any(w in n for w in (
         "check", "did i pass", "am i pass", "passed", "failed",
         "my result", "result?", "see my", "show my", "find my",
-        "search my", "look up", "lookup"))
+        "search my", "look up", "lookup", "see result",
+        "show result", "published", "result of"))
     if wants_check or code:
         if not code:
             return with_program({"action": "need_code",

@@ -2256,6 +2256,8 @@ _KU_STATUS_LABELS = {
     "name-found": "🔎 **Name found** in a result notice "
                   "(this alone is not pass/fail)",
     "notice": "🔎 Found in a result notice",
+    "retotal-pass": "✅ **Re-totaling: PASS** — grade stands",
+    "retotal-fail": "❌ **Re-totaling: FAIL remains** — grade stands",
 }
 
 
@@ -2339,6 +2341,10 @@ def format_ku_check(data: dict, notice: dict | None = None) -> str:
             label = ("Failed subjects" if str(match.get("status"))
                      in ("fail", "compartment") else "Courses")
             lines.append(f"{label}: " + ", ".join(courses))
+        if match.get("verdict"):
+            lines.append(_md_escape(match["verdict"]))
+        if match.get("courseTitle"):
+            lines.append("Course: " + _md_escape(match["courseTitle"]))
         if match.get("line"):
             lines.append(_md_escape(match["line"]))
         if match.get("conflict"):
@@ -2636,7 +2642,8 @@ def _watch_matches_for_post(data: dict, post: dict,
         if not isinstance(m, dict):
             continue
         if m.get("status") not in ("pass", "subject-pass", "fail",
-                                   "compartment"):
+                                   "compartment", "retotal-pass",
+                                   "retotal-fail"):
             continue
         if link and str(m.get("link") or "") != link:
             continue
